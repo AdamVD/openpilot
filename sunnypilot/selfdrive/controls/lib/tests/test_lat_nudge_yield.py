@@ -129,6 +129,27 @@ class TestYield:
       assert abs(out) <= abs(u) + 1e-9 and out * u >= 0.0
     assert y.violations == 0
 
+  @SIDES
+  def test_s_bend_no_carryover(self, s):
+    y = make()
+    run(y, 300, u=1.0 * s, angle=30.0 * s, torque=-3500.0 * s)
+    assert y.y > 0.99
+    # wheel is now on the other side of centre, controller steering into the NEW curve, driver not pushing
+    out = run(y, 1, u=-0.8 * s, angle=-20.0 * s, torque=0.0)
+    assert out == -0.8 * s and y.y == 0.0
+
+  @SIDES
+  def test_sign_change_is_step_free(self, s):
+    y = make()
+    run(y, 300, u=0.2 * s, angle=10.0 * s, torque=-3500.0 * s)
+    prev = None
+    for a in np.linspace(5.0, -5.0, 201):
+      u = (0.2 if a > 0 else -0.2) * s      # controller follows the curve through centre
+      out = y.update(3, True, True, u, a * s, 0.0, 10.0)
+      if prev is not None and (a > 0.05 or a < -0.05):
+        assert abs(out - prev[0]) <= abs(u - prev[1]) + DT / RELEASE_GRACE + 1e-9
+      prev = (out, u)
+
   def test_monotone_in_push(self):
     prev = None
     for push in range(0, 3001, 100):

@@ -178,9 +178,12 @@ class TestControlsLatNudge:
     recs = [r.step(40.0 * s, 300.0 * s, 0.0) for _ in range(200)]
     first_off = next(i for i, x in enumerate(recs) if not x['lat'])
     assert recs[first_off]['pausedBy'] == 'earlyRelease'
-    assert first_off > 10                          # needed plan history + sustain, not instant
-    nxt = r.step(40.0 * s, 300.0 * s, 0.0)
+    assert first_off >= 9                          # needed the 0.1 s sustain, not instant
+    nxt = recs[first_off + 1]
     assert not nxt['planValid'] and nxt['u'] == 0.0
+    # driver keeps holding lightly into the turn (< RESUME_TORQUE): one release, grace, one resume -- no chatter
+    lat = [x['lat'] for x in recs]
+    assert sum(a != b for a, b in zip(lat, lat[1:], strict=False)) == 2
 
   @SIDES
   def test_mode1_no_early_release(self, s):
@@ -201,6 +204,28 @@ class TestControlsLatNudge:
         seq.append((rec['lat'], rec['u']))
       outs.append(seq)
     assert outs[0] == outs[1] == outs[2] == outs[3]
+
+  def test_mode0_wiring_is_inert(self):
+    # random hands-on driving at mode 0: the yield passes the PID output through untouched, the integrator
+    # hold is never asserted, no label, and the only pause reasons are the shipped ones
+    rng = np.random.default_rng(7)
+    r = Rig(0)
+    angle, plan, tq = 0.0, 0.0, 0.0
+    seen = set()
+    for k in range(6000):
+      if k % 200 == 0:
+        tgt = rng.uniform(-60, 60)
+        push = rng.choice([0.0, 0.0, -1.0, 1.0]) * rng.uniform(300, 2500)
+      plan += float(np.clip(tgt - plan, -0.4, 0.4))
+      tq = push * np.sign(angle if angle else 1.0) * -1.0 if push else 0.0
+      angle += float(np.clip(plan - angle, -0.3, 0.3)) - (0.25 * np.sign(angle) if push > 0 else 0.0)
+      rate = -20.0 * np.sign(angle) if push > 0 else 0.0
+      rec = r.step(float(angle), float(tq), float(plan), rate=float(rate))
+      assert rec['u'] == rec['before'] and rec['y'] == 0.0 and not rec['label'] and rec['mode'] == 0
+      assert not r.c.lat_integrator_hold()
+      assert rec['pausedBy'] in ('none', 'curveExit', 'sharpTurn', 'blinker')
+      seen.add(rec['pausedBy'])
+    assert 'curveExit' in seen and 'none' in seen      # the scenario actually exercised the pause
 
   def test_log_roundtrip(self):
     r = Rig(3)

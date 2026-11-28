@@ -84,7 +84,9 @@ class ControlsExt(ModelStateBase):
       self.lat_plan_valid = False
 
   def lat_integrator_hold(self) -> bool:
-    """Freeze the lateral integrator while the yield is taking command away, so it cannot wind up against the driver."""
+    """Freeze the lateral integrator while the yield is taking command away, so it cannot wind up against the driver.
+    It rides on the controller's steer_limited_by_safety input, so the steer-saturated timer is paused too
+    (the yield only exists below 18 m/s with the driver's hands pushing the wheel)."""
     return self.lat_nudge_yield.y > 0.0
 
   def apply_lat_nudge_yield(self, sm: messaging.SubMaster, lat_active: bool, steer: float) -> float:
@@ -98,6 +100,7 @@ class ControlsExt(ModelStateBase):
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
     if self.blinker_pause_lateral.update(sm['carState']):
       self.lat_paused_by = 'blinker'
+      self.curve_exit_pause_lateral.note_skipped()
       return False
 
     if self.curve_exit_pause_lateral.update(sm['carState'], sm['liveParameters'].angleOffsetDeg, sm.logMonoTime['carState'],

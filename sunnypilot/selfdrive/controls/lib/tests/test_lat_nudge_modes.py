@@ -9,7 +9,7 @@ import pytest
 from cereal import car
 
 from openpilot.sunnypilot.selfdrive.controls.lib.curve_exit_pause_lateral import (
-  CurveExitPauseLateral, sanitize_mode, ENTRY_TIME, RELEASE_GRACE, KEEP_ANGLE, PLAN_RATE_WINDOW)
+  CurveExitPauseLateral, sanitize_mode, ENTRY_TIME, RELEASE_GRACE, KEEP_ANGLE, PLAN_RATE_WINDOW, RELEASE_MIN_ACTIVE, RELEASE_TIME, LABEL_MAX_GAP)
 
 DT = 0.01
 SIDES = pytest.mark.parametrize("s", [1, -1], ids=["left", "right"])
@@ -91,6 +91,16 @@ class TestLabelAndArming:
     assert not r.p.label
 
   @SIDES
+  def test_mode1_driver_far_outside_plan_is_an_exit(self, s):
+    # ramp fork: the model keeps the turn, the driver steers out of it. Once the wheel is more than
+    # LABEL_MAX_GAP outside the plan the push is no longer a nudge and the shipped pause applies again.
+    r = Rig(1)
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=(30.0 + LABEL_MAX_GAP - 1.0) * s, n=300)
+    assert not ever and r.p.label
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=(30.0 + LABEL_MAX_GAP + 1.0) * s, n=arm_frames() + 2)
+    assert ever and not r.p.label
+
+  @SIDES
   def test_label_needs_full_plan_history(self, s):
     r = Rig(1)
     r.step(30.0 * s, 0, plan=33.0 * s, n=int(PLAN_RATE_WINDOW / DT))
@@ -152,8 +162,12 @@ class TestResume:
 
 
 class TestEarlyRelease:
-  def _release_case(self, r, s, torque, n=60):
-    # wheel held at 40 deg by the driver, plan 10 deg inside and leaving the turn at 40 deg/s
+  def _release_case(self, r, s, torque, n=60, settle=60):
+    # lateral active and steady for 0.6 s, then: wheel held at 40 deg by the driver, plan 10 deg inside and
+    # leaving the turn at 40 deg/s
+    if settle:
+      _, ever, *_ = r.step(40.0 * s, torque * s, plan=40.0 * s, n=settle)
+      assert not ever
     return r.step(40.0 * s, torque * s, plan=30.0 * s, d_plan=-40.0 * s, n=n)
 
   @SIDES
@@ -164,12 +178,50 @@ class TestEarlyRelease:
     assert r.p.entered_by == 'earlyRelease'
 
   @SIDES
-  def test_mode2_release_needs_plan_history_and_sustain(self, s):
-    r = Rig(2)
-    _, ever, *_ = self._release_case(r, s, 300, n=29)
+  def test_mode2_release_needs_sustain(self, s):
+    # the plan's 0.2 s backward difference sees the step from 40 to 30 at once, so the sustain timer is the limit
+    _, ever, *_ = self._release_case(Rig(2), s, 300, n=int(RELEASE_TIME / DT) - 1)
     assert not ever
-    _, ever, *_ = self._release_case(Rig(2), s, 300, n=31)
+    _, ever, *_ = self._release_case(Rig(2), s, 300, n=int(RELEASE_TIME / DT) + 1)
     assert ever
+
+  @SIDES
+  def test_mode2_no_release_until_lateral_active_half_second(self, s):
+    # re-engage in a curve: controlsd slews the plan from the wheel toward a model that is 15 deg inside at
+    # ~100 deg/s. That slew must not read as "the plan is leaving the turn".
+    r = Rig(2)
+    r.step(40.0 * s, 500 * s, plan_valid=False, n=50)
+    _, ever, _, plan = r.step(40.0 * s, 500 * s, plan=40.0 * s, d_plan=-100.0 * s, n=15)
+    assert not ever
+    _, ever, *_ = r.step(40.0 * s, 500 * s, plan=plan, n=300)   # model steady 15 deg inside the wheel
+    assert not ever
+    assert r.p.plan_active_time >= RELEASE_MIN_ACTIVE
+
+  @SIDES
+  def test_mode2_release_recatch_does_not_chatter(self, s):
+    # the reviewer's loop: release -> driver holds into the turn -> resume -> plan slews in again -> release ...
+    r = Rig(2)
+    self._release_case(r, s, 500, n=35)
+    assert r.p.paused
+    edges, prev = 0, True
+    for _ in range(6):
+      # while paused the plan is invalid; the driver holds the wheel still, into the turn
+      for _ in range(100):
+        out, *_ = r.step(40.0 * s, 500 * s, plan_valid=not r.p.paused, plan=40.0 * s if r.p.plan_active_time < 0.01 else 25.0 * s)
+        edges += out != prev
+        prev = out
+    assert edges == 1          # one resume, and it stays resumed
+
+  @SIDES
+  def test_blinker_gap_clears_history(self, s):
+    r = Rig(2)
+    self_torque = 3000 * s
+    r.step(40.0 * s, self_torque, plan=40.0 * s, n=60)
+    r.p.note_skipped()         # blinker pause held lateral for a while; update() was not called
+    assert r.p.plan_active_time == 0.0 and len(r.p._torque_hist) == 0
+    # hands now off, plan leaving: the stale 3000-count samples must not count as hands-on
+    _, ever, *_ = r.step(40.0 * s, 0, plan=30.0 * s, d_plan=-40.0 * s, n=100)
+    assert not ever
 
   @SIDES
   def test_mode2_hands_off_never_releases(self, s):
@@ -186,9 +238,11 @@ class TestEarlyRelease:
   @SIDES
   def test_mode2_no_release_small_angle_or_fast(self, s):
     r = Rig(2)
+    r.step(25.0 * s, 300 * s, plan=25.0 * s, n=60)
     _, ever, *_ = r.step(25.0 * s, 300 * s, plan=15.0 * s, d_plan=-40.0 * s, n=30)
     assert not ever
     r = Rig(2)
+    r.step(40.0 * s, 300 * s, plan=40.0 * s, n=60, v=20.0)
     _, ever, *_ = r.step(40.0 * s, 300 * s, plan=30.0 * s, d_plan=-40.0 * s, n=60, v=20.0)
     assert not ever
 
@@ -216,7 +270,7 @@ class TestEarlyRelease:
   @SIDES
   def test_mode2_release_free_return_ends_by_grace(self, s):
     r = Rig(2)
-    self._release_case(r, s, 300, n=35)
+    self._release_case(r, s, 300, n=int(RELEASE_TIME / DT) + 2)
     assert r.p.paused
     # hands light, wheel self-returns at 30 deg/s (40 -> ~5 deg); pause lasts the grace, then lateral comes back
     out, _, angle, _ = r.step(40.0 * s, 150 * s, plan_valid=False, d_angle=-30.0 * s, n=int(RELEASE_GRACE / DT) - 10)
@@ -234,6 +288,7 @@ class TestRobustness:
   @SIDES
   def test_mode_switch_mid_pause(self, s):
     r = Rig(2)
+    r.step(40.0 * s, 300 * s, plan=40.0 * s, n=60)
     r.step(40.0 * s, 300 * s, plan=30.0 * s, d_plan=-40.0 * s, n=35)
     assert r.p.paused
     r.p.mode = 0
@@ -266,6 +321,7 @@ class TestRobustness:
   @SIDES
   def test_disable_clears_everything(self, s):
     r = Rig(2)
+    r.step(40.0 * s, 300 * s, plan=40.0 * s, n=60)
     r.step(40.0 * s, 300 * s, plan=30.0 * s, d_plan=-40.0 * s, n=35)
     assert r.p.paused
     r.p.enabled = False
@@ -275,12 +331,12 @@ class TestRobustness:
   @SIDES
   def test_same_frame_double_call(self, s):
     r = Rig(2)
-    for i in range(60):
+    for i in range(120):
       r.frame += 1
       r.CS.vEgo = 10.0
       r.CS.steeringAngleDeg = 40.0 * s
       r.CS.steeringTorque = 300 * s
-      plan = (30.0 - 0.4 * i) * s
+      plan = (40.0 if i < 60 else 30.0 - 0.4 * (i - 60)) * s
       a = r.p.update(r.CS, 0.0, r.frame, plan, True)
       t = (r.p.release_timer, r.p.entry_timer, len(r.p._plan_hist))
       b = r.p.update(r.CS, 0.0, r.frame, plan, True)

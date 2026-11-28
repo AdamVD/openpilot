@@ -64,6 +64,7 @@ RESUME_TORQUE = 400    # counts back INTO the turn -> resume immediately (driver
 
 # --- LatNudgeMode >= 1 ---
 LABEL_PLAN_RATE = 10.0    # deg/s; plan unwinding slower than this still wants the turn
+LABEL_MAX_GAP = 15.0      # deg; a wheel pushed further than this outside the plan is the driver leaving, not nudging
 PLAN_RATE_WINDOW = 0.2    # s, backward difference for the plan unwind rate
 WHEEL_RATE_WINDOW = 0.1   # s, backward difference for the wheel unwind rate (resume rule)
 RESUME_TIME = 0.15        # s the into-turn torque must be sustained before lateral resumes
@@ -75,6 +76,9 @@ RELEASE_PLAN_RATE = 25.0  # deg/s the plan is unwinding
 RELEASE_TIME = 0.1        # s the condition must hold (plain; resets on a false frame)
 HANDS_ON_TORQUE = 200     # counts; max |driver torque| over HANDS_ON_WINDOW must exceed this
 HANDS_ON_WINDOW = 0.3     # s
+RELEASE_MIN_ACTIVE = 0.5  # s lateral must have been continuously active. On (re)engage controlsd slews the plan from
+                          # the wheel to the model at 50-190 deg/s; that slew is not the plan leaving the turn, and
+                          # reading it as one makes a release -> resume -> release loop.
 
 MAX_MODE = 3
 _EPS = 1e-9
@@ -120,6 +124,7 @@ class CurveExitPauseLateral:
     self.entered_by = 'none'   # 'none' | 'curveExit' | 'earlyRelease'
     self.release_timer = 0.0
     self.resume_timer = 0.0
+    self.plan_active_time = 0.0   # s the plan has been continuously valid (lateral active)
     self._angle_hist: deque[float] = deque(maxlen=int(round(WHEEL_RATE_WINDOW / dt)) + 1)
     self._plan_hist: deque[float] = deque(maxlen=int(round(PLAN_RATE_WINDOW / dt)) + 1)
     self._torque_hist: deque[float] = deque(maxlen=int(round(HANDS_ON_WINDOW / dt)))
@@ -133,6 +138,17 @@ class CurveExitPauseLateral:
   def get_params(self) -> None:
     self.enabled = self.params.get_bool("CurveExitPauseLateralControl")
     self.mode = self._read_mode()
+
+  def note_skipped(self) -> None:
+    """A cycle went by without update() (another pause returned first): the backward differences and the
+    hands-on window would otherwise span the gap. Shipped pause state is untouched."""
+    self._angle_hist.clear()
+    self._plan_hist.clear()
+    self._torque_hist.clear()
+    self.plan_active_time = 0.0
+    self.release_timer = 0.0
+    self.resume_timer = 0.0
+    self.label = False
 
   def _clear_nudge_state(self) -> None:
     self.label = False
@@ -162,8 +178,10 @@ class CurveExitPauseLateral:
     self._torque_hist.append(abs(CS.steeringTorque))
     if plan_valid:
       self._plan_hist.append(plan_angle_deg)
+      self.plan_active_time = min(self.plan_active_time + self.dt, 10.0)
     else:
       self._plan_hist.clear()
+      self.plan_active_time = 0.0
     wheel_unwind = None
     if len(self._angle_hist) == self._angle_hist.maxlen:
       wheel_unwind = -(self._angle_hist[-1] - self._angle_hist[0]) * sgn / WHEEL_RATE_WINDOW
@@ -171,9 +189,10 @@ class CurveExitPauseLateral:
     if len(self._plan_hist) == self._plan_hist.maxlen:
       plan_unwind = -(self._plan_hist[-1] - self._plan_hist[0]) * sgn / PLAN_RATE_WINDOW
 
-    # label: the plan is at or beyond the wheel (into the turn) and is not leaving the turn
+    # label: the plan is at or beyond the wheel (into the turn), not by so much that the driver has plainly
+    # left it, and is not itself leaving the turn
     self.label = bool(self.mode >= 1 and plan_unwind is not None and
-                      (plan_angle_deg - angle) * sgn >= 0.0 and plan_unwind < LABEL_PLAN_RATE)
+                      0.0 <= (plan_angle_deg - angle) * sgn <= LABEL_MAX_GAP and plan_unwind < LABEL_PLAN_RATE)
 
     if not self.paused:
       arming = (torque_to_center > ENTRY_TORQUE and abs(angle) > ENTRY_ANGLE and
@@ -188,7 +207,8 @@ class CurveExitPauseLateral:
         self.entered_by = 'curveExit'
 
       if self.mode >= 2 and not self.paused:
-        releasing = (plan_unwind is not None and abs(angle) > RELEASE_ANGLE and MIN_SPEED < CS.vEgo < MAX_SPEED and
+        releasing = (plan_unwind is not None and self.plan_active_time >= RELEASE_MIN_ACTIVE - _EPS and
+                     abs(angle) > RELEASE_ANGLE and MIN_SPEED < CS.vEgo < MAX_SPEED and
                      (angle - plan_angle_deg) * sgn > RELEASE_ERR and plan_unwind > RELEASE_PLAN_RATE)
         self.release_timer = self.release_timer + self.dt if releasing else 0.0
         hands_on = len(self._torque_hist) == self._torque_hist.maxlen and max(self._torque_hist) > HANDS_ON_TORQUE

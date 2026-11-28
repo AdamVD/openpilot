@@ -78,7 +78,7 @@ def lat_nudge_mode_alert(mode: int, what: str) -> Alert:
     f"Steer mode {mode}",
     what,
     AlertStatus.normal, AlertSize.mid,
-    Priority.MID, VisualAlert.none, AudibleAlert.none, 2.5)
+    Priority.LOWER, VisualAlert.none, AudibleAlert.none, 3.)
 
 
 class EventsSP(EventsBase):
@@ -253,9 +253,9 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.MID, VisualAlert.none, AudibleAlert.prompt, 3.),
   },
 
-  # LatNudgeMode changed by the 4x LKAS gesture (lat_nudge_gesture.py). PERMANENT so it shows whatever
-  # the engagement state; MID so it is not hidden by the LOW "Automatic Lane Centering is OFF" text the
-  # same press can raise (that alert keeps its own chime only if it wins; ties go to the older alert).
+  # LatNudgeMode changed by the 4x LKAS gesture (lat_nudge_gesture.py). PERMANENT so it shows whatever the
+  # engagement state. LOWER on purpose: it must never cover a driver-monitoring or steering alert. The MADS
+  # alert the same press raises is silent-text for 0.2 s (or 1 s of "Lane Centering is OFF"); the mode shows after.
   EventNameSP.latNudgeMode0: {
     ET.PERMANENT: lat_nudge_mode_alert(0, "stock"),
   },

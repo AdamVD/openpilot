@@ -54,6 +54,7 @@ class LatNudgeYield:
     self.dt = dt
     self.counts = YIELD_COUNTS_DEFAULT
     self.y = 0.0
+    self.side = 0.0     # side of centre the current yield was earned on
     self.violations = 0
     self.get_params()
 
@@ -72,6 +73,12 @@ class LatNudgeYield:
 
     sgn = (1.0 if angle_deg > 0 else -1.0) if abs(angle_deg) > 1e-3 else 0.0
     torque_to_center = -steering_torque * sgn
+
+    # a yield earned in one curve must not thin the assist in the next one (S-bend). Dropping it at the sign
+    # change is step-free: whatever was being removed pointed into the OLD side, which is toward centre now.
+    if sgn != 0.0 and sgn != self.side:
+      self.y = 0.0
+      self.side = sgn
 
     y_raw = 0.0
     if label and MIN_SPEED < v_ego < MAX_SPEED and abs(angle_deg) > KEEP_ANGLE and math.isfinite(torque_to_center):

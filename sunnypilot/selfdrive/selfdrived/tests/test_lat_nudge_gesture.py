@@ -11,7 +11,7 @@ from cereal import car, custom
 from openpilot.common.params import Params
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP, EventsSP, ET
-from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Priority
+from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Priority, Alert, AlertStatus, AlertSize, VisualAlert, AudibleAlert
 from openpilot.sunnypilot.selfdrive.selfdrived.lat_nudge_gesture import (
   LatNudgeGesture, update_lat_nudge_gesture, next_lat_nudge_mode, MODE_EVENTS)
 
@@ -138,11 +138,10 @@ class TestAlerts:
       a = entry[ET.PERMANENT]
       assert a.alert_text_1 == f"Steer mode {MODE_EVENTS.index(name)}" and a.alert_text_2 == text
       assert len(a.alert_text_1) <= 12      # drawn large with a second line on the comma four
-      assert a.priority == Priority.MID and a.duration == int(2.5 / 0.01)
+      assert a.priority == Priority.LOWER and a.duration == int(3. / 0.01)
 
-  def test_mode_text_is_what_shows_after_the_fourth_press(self):
-    # the 4th press also raises a MADS event; whichever of its alerts appears, the mode text must be on
-    # screen for most of its 2.5 s
+  def test_mode_text_shows_after_the_fourth_press(self):
+    # the 4th press also raises a MADS event; its alert may show first, then the mode for at least 1.5 s
     for mads_event, types in ((EventNameSP.lkasEnable, [ET.PERMANENT, ET.ENABLE]),
                               (EventNameSP.lkasDisable, [ET.PERMANENT, ET.USER_DISABLE]),
                               (EventNameSP.manualSteeringRequired, [ET.PERMANENT, ET.USER_DISABLE])):
@@ -152,9 +151,24 @@ class TestAlerts:
       am = AlertManager()
       am.add_many(0, ev.create_alerts(types, [None] * 6))
       shown = 0
-      for frame in range(1, 250):
+      for frame in range(1, 300):
         am.process_alerts(frame, set())
         shown += am.current_alert.alert_text_2 == TEXTS[2]
-      assert shown >= 200, (mads_event, shown)
-      am.process_alerts(300, set())
+      assert shown >= 150, (mads_event, shown)
+      am.process_alerts(400, set())
       assert am.current_alert.alert_text_1 == ""
+
+  def test_mode_alert_never_covers_a_more_important_alert(self):
+    for prio in (Priority.LOW, Priority.MID, Priority.HIGH):
+      am = AlertManager()
+      other = Alert("Pay Attention", "", AlertStatus.normal, AlertSize.small, prio, VisualAlert.none, AudibleAlert.none, .1)
+      other.alert_type = "driverDistracted/permanent"
+      other.event_type = ET.PERMANENT
+      ev = EventsSP()
+      ev.add(EventNameSP.latNudgeMode1)
+      mode_alerts = ev.create_alerts([ET.PERMANENT], [None] * 6)
+      for frame in range(200):
+        # the other alert was already up and is re-added every frame; the mode alert arrives at frame 50
+        am.add_many(frame, [other] + (mode_alerts if frame == 50 else []))
+        am.process_alerts(frame, set())
+        assert am.current_alert.alert_text_1 == "Pay Attention", (prio, frame)
