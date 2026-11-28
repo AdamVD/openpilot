@@ -153,7 +153,7 @@ class ControlsExt(ModelStateBase):
 
     pause = self.curve_exit_pause_lateral
     ln = CC_SP.latNudge
-    ln.mode = pause.mode
+    ln.mode = pause.mode if pause.enabled else 0   # the mode in effect: everything is inert with the pause disabled
     ln.label = pause.label
     ln.armTimer = pause.entry_timer
     ln.releaseTimer = pause.release_timer

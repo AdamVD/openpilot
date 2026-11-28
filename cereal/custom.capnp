@@ -397,15 +397,15 @@ struct CarControlSP @0xa5cd762cd951a455 {
   # Steering nudge / exit-release mode (param LatNudgeMode). Logged every control cycle so a drive can be
   # scored offline: lateral/nudge_scorecard.py.
   struct LatNudge {
-    mode @0 :UInt8;                 # LatNudgeMode as the controller is using it this cycle
+    mode @0 :UInt8;                 # LatNudgeMode in effect this cycle (0 when the curve-exit pause is disabled)
     label @1 :Bool;                 # plan still wants the turn (a push toward centre is a nudge, not an exit)
     armTimer @2 :Float32;           # curve-exit pause leaky entry timer [s]
     releaseTimer @3 :Float32;       # plan-led early-release sustain timer [s]
     pausedBy @4 :PausedBy;          # which pause is holding lateral off this cycle
     yieldFrac @5 :Float32;          # fraction of full-scale torque removed from the into-turn command (mode 3)
     yieldViolations @6 :UInt32;     # cycles where the yield would have raised |torque| or flipped its sign; must stay 0
-    planAngleDeg @7 :Float32;       # pidState.steeringAngleDesiredDeg - angleOffsetDeg from the previous cycle
-    planValid @8 :Bool;             # previous cycle had lateral active on a PID tune, so planAngleDeg is a real plan
+    planAngleDeg @7 :Float32;       # this cycle's pidState.steeringAngleDesiredDeg - angleOffsetDeg; the NEXT cycle's pause logic uses it
+    planValid @8 :Bool;             # lateral was active on a PID tune this cycle, so planAngleDeg is a real plan
     torqueBeforeYield @9 :Float32;  # lateral controller output before the yield
 
     enum PausedBy {

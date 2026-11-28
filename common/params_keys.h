@@ -153,8 +153,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"BlinkerPauseLateralControl", {PERSISTENT | BACKUP, INT, "0"}},
     {"CurveExitPauseLateralControl", {PERSISTENT | BACKUP, INT, "1"}},  // pause lateral while driver straightens out of a sharp curve (EPS resists assisted unwinds)
     {"SharpTurnPauseLateralControl", {PERSISTENT | BACKUP, INT, "1"}},  // pause lateral during sharp low-speed hand-steered maneuvers (parking lots; beyond LKAS torque authority)
-    {"LatNudgeMode", {PERSISTENT | BACKUP, INT, "0"}},  // 0 shipped | 1 no pause on an outward nudge + debounced resume | 2 + plan-led early release on curve exits | 3 + yield on a nudge. Cycled by 4 LKAS presses
-    {"LatNudgeYieldCounts", {PERSISTENT | BACKUP, INT, "1500"}},  // mode 3: driver torque counts above onset that remove the full into-turn command (smaller = lighter nudge), clamped 500..4000
+    {"LatNudgeMode", {PERSISTENT, INT, "0"}},  // 0 shipped | 1 no pause on an outward nudge + debounced resume | 2 + plan-led early release on curve exits | 3 + yield on a nudge. Cycled by 4 LKAS presses
+    {"LatNudgeYieldCounts", {PERSISTENT, INT, "1500"}},  // mode 3: driver torque counts above onset that remove the full into-turn command (smaller = lighter nudge), clamped 500..4000
     {"SteerSaturatedMinSpeed", {PERSISTENT | BACKUP, INT, "50"}},  // MPH or km/h; below this the "Take Control" steer-saturation nag is suppressed
     {"Brightness", {PERSISTENT | BACKUP, INT, "0"}},
     {"CarList", {PERSISTENT, JSON}},

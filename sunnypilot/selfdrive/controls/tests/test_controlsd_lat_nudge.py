@@ -17,7 +17,7 @@ import cereal.messaging as messaging
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda.values import CAR as HONDA
 from openpilot.common.params import Params
-from openpilot.selfdrive.car.helpers import convert_to_capnp
+from openpilot.selfdrive.car.helpers import convert_to_capnp, convert_carControlSP
 from openpilot.selfdrive.controls.controlsd import Controls
 from openpilot.sunnypilot.selfdrive.controls.lib.curve_exit_pause_lateral import ENTRY_TIME
 
@@ -226,6 +226,21 @@ class TestControlsLatNudge:
       assert rec['pausedBy'] in ('none', 'curveExit', 'sharpTurn', 'blinker')
       seen.add(rec['pausedBy'])
     assert 'curveExit' in seen and 'none' in seen      # the scenario actually exercised the pause
+
+  def test_card_can_still_convert_carControlSP(self):
+    # card builds the car-interface dataclass from every published carControlSP; a field it does not know
+    # must not break that (it would take card down on every drive)
+    r = Rig(3)
+    r.settle_plan(30.0, 35.0, n=50)
+    dat = r.c.pm.sent['carControlSP']
+    cc_sp = convert_carControlSP(messaging.log_from_bytes(dat.to_bytes()).carControlSP)
+    assert cc_sp.mads is not None and not hasattr(cc_sp, 'latNudge')
+
+  def test_logged_mode_is_zero_when_pause_disabled(self):
+    r = Rig(3)
+    r.c.curve_exit_pause_lateral.enabled = False
+    recs = [r.step(30.0, -1500.0, 35.0, rate=-20.0) for _ in range(100)]
+    assert all(x['mode'] == 0 and x['y'] == 0.0 and x['u'] == x['before'] and x['lat'] for x in recs)
 
   def test_log_roundtrip(self):
     r = Rig(3)
