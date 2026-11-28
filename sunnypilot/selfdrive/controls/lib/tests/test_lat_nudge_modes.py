@@ -263,6 +263,23 @@ class TestEarlyRelease:
     assert not ever
 
   @SIDES
+  def test_mode2_release_sustain_resets_on_a_false_frame(self, s):
+    r = Rig(2)
+    r.step(40.0 * s, 300 * s, plan=40.0 * s, n=60)
+    plan = 30.0 * s
+    for _ in range(20):
+      # 8 frames of "plan leaving", then one frame where the plan is back at the wheel
+      _, ever, _, plan = r.step(40.0 * s, 300 * s, plan=plan, d_plan=-40.0 * s, n=8)
+      assert not ever
+      _, ever, *_ = r.step(40.0 * s, 300 * s, plan=40.0 * s, model=plan, n=1)
+      assert not ever and r.p.release_timer == 0.0
+
+  def test_label_false_at_centred_wheel(self):
+    r = Rig(1)
+    r.step(0.0, 0, plan=0.0, n=50)
+    assert not r.p.label
+
+  @SIDES
   def test_mode2_hands_off_never_releases(self, s):
     r = Rig(2)
     _, ever, *_ = self._release_case(r, s, 50, n=60)

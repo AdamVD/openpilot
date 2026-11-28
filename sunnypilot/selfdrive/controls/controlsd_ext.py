@@ -38,7 +38,9 @@ class ControlsExt(ModelStateBase):
     self.lat_nudge_yield = LatNudgeYield()
     self.lat_plan_angle_deg: float = 0.0
     self.lat_plan_valid: bool = False
-    self.lat_paused_by: str = 'none'
+    self.lat_paused_by: str = 'none'      # reason behind this cycle's CC.latActive (first get_lat_active call of the cycle)
+    self.lat_mode_used: int = 0           # LatNudgeMode in effect for that decision
+    self._lat_reason_frame: int = -1
     self.lat_torque_before_yield: float = 0.0
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
@@ -109,22 +111,31 @@ class ControlsExt(ModelStateBase):
     return self.lat_nudge_yield.update(mode, lat_active, pause.label, steer,
                                        CS.steeringAngleDeg - sm['liveParameters'].angleOffsetDeg, CS.steeringTorque, CS.vEgo)
 
+  def _note_lat_reason(self, sm: messaging.SubMaster, reason: str) -> None:
+    # get_lat_active runs again in publish(); log what the FIRST call (the one behind CC.latActive) decided
+    frame = sm.logMonoTime['carState']
+    if frame != self._lat_reason_frame:
+      self._lat_reason_frame = frame
+      self.lat_paused_by = reason
+      pause = self.curve_exit_pause_lateral
+      self.lat_mode_used = pause.mode if pause.enabled else 0
+
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
     if self.blinker_pause_lateral.update(sm['carState']):
-      self.lat_paused_by = 'blinker'
+      self._note_lat_reason(sm, 'blinker')
       self.curve_exit_pause_lateral.note_skipped()
       return False
 
     if self.curve_exit_pause_lateral.update(sm['carState'], sm['liveParameters'].angleOffsetDeg, sm.logMonoTime['carState'],
                                             self.lat_plan_angle_deg, self.lat_plan_valid, self.lat_model_angle_deg(sm)):
-      self.lat_paused_by = 'earlyRelease' if self.curve_exit_pause_lateral.entered_by == 'earlyRelease' else 'curveExit'
+      self._note_lat_reason(sm, 'earlyRelease' if self.curve_exit_pause_lateral.entered_by == 'earlyRelease' else 'curveExit')
       return False
 
     if self.sharp_turn_pause_lateral.update(sm['carState'], sm.logMonoTime['carState']):
-      self.lat_paused_by = 'sharpTurn'
+      self._note_lat_reason(sm, 'sharpTurn')
       return False
 
-    self.lat_paused_by = 'none'
+    self._note_lat_reason(sm, 'none')
     ss_sp = sm['selfdriveStateSP']
     if ss_sp.mads.available:
       return bool(ss_sp.mads.active)
@@ -165,7 +176,7 @@ class ControlsExt(ModelStateBase):
 
     pause = self.curve_exit_pause_lateral
     ln = CC_SP.latNudge
-    ln.mode = pause.mode if pause.enabled else 0   # the mode in effect: everything is inert with the pause disabled
+    ln.mode = self.lat_mode_used   # the mode behind this cycle's decision (0 when the curve-exit pause is disabled)
     ln.label = pause.label
     ln.armTimer = pause.entry_timer
     ln.releaseTimer = pause.release_timer

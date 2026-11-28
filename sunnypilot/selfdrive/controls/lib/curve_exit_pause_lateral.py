@@ -213,7 +213,7 @@ class CurveExitPauseLateral:
 
     # label: the plan is at or beyond the wheel (into the turn), not by so much that the driver has plainly
     # left it, and is not itself leaving the turn
-    self.label = bool(self.mode >= 1 and plan_unwind is not None and
+    self.label = bool(self.mode >= 1 and sgn != 0.0 and plan_unwind is not None and
                       0.0 <= (plan_angle_deg - angle) * sgn <= LABEL_MAX_GAP and plan_unwind < LABEL_PLAN_RATE)
 
     if not self.paused:
@@ -246,6 +246,7 @@ class CurveExitPauseLateral:
           self.paused = True
           self.grace_timer = RELEASE_GRACE
           self.entered_by = 'earlyRelease'
+          self.release_timer = 0.0
       else:
         self.release_timer = 0.0
       self.resume_timer = 0.0

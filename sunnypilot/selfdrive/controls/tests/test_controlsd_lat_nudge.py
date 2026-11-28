@@ -87,7 +87,7 @@ class Rig:
   def curvature_for(self, angle_deg: float, v: float) -> float:
     return -self.VM.calc_curvature(math.radians(angle_deg), v, 0.0)
 
-  def step(self, angle, torque, plan_angle, v=10.0, rate=0.0, pressed=False):
+  def step(self, angle, torque, plan_angle, v=10.0, rate=0.0, pressed=False, blinker=False):
     sm = self.c.sm
     self.t += 1
     sm.logMonoTime['carState'] = self.t * 10_000_000
@@ -97,6 +97,7 @@ class Rig:
     CS.steeringTorque = torque
     CS.steeringRateDeg = rate
     CS.steeringPressed = pressed
+    CS.leftBlinker = blinker
     CS.canValid = True
     sm['modelV2'].action.desiredCurvature = self.curvature_for(plan_angle, v)
     CC, lac_log = self.c.state_control()
@@ -258,6 +259,41 @@ class TestControlsLatNudge:
     r.c.curve_exit_pause_lateral.enabled = False
     recs = [r.step(30.0, -1500.0, 35.0, rate=-20.0) for _ in range(100)]
     assert all(x['mode'] == 0 and x['y'] == 0.0 and x['u'] == x['before'] and x['lat'] for x in recs)
+
+  @SIDES
+  def test_integrator_is_held_while_yielding(self, s):
+    # unsaturated PID (0.5 deg of error), driver pushing above the yield onset but below steeringPressed (1200)
+    def run(hold: bool):
+      r = Rig(3)
+      if not hold:
+        r.c.lat_integrator_hold = lambda: False
+      r.settle_plan(30.0 * s, 30.5 * s, n=100)
+      i0 = r.log[-1]['i']
+      for _ in range(200):
+        rec = r.step(30.0 * s, -1000.0 * s, 30.5 * s)
+      assert rec['y'] > 0.2 and abs(rec['before']) < 0.99
+      return abs(rec['i'] - i0)
+    assert run(True) < 1e-3         # one cycle of integration: the hold uses the previous cycle's yield
+    assert run(False) > 0.05        # without the hold the integrator winds against the driver
+
+  @SIDES
+  def test_plan_is_in_the_offset_free_frame(self, s):
+    r = Rig(1)
+    r.c.sm['liveParameters'].angleOffsetDeg = 3.0
+    for _ in range(300):
+      rec = r.step(30.0 * s + 3.0, 0.0, 35.0 * s)      # raw wheel reads 3 deg high; true angle 30
+    assert rec['plan'] == pytest.approx(rec['des'] - 3.0, abs=1e-4)
+    assert rec['plan'] == pytest.approx(35.0 * s, abs=0.5) and rec['label']
+
+  def test_blinker_pause_is_logged_and_clears_history(self):
+    r = Rig(2)
+    r.c.blinker_pause_lateral.enabled = True
+    r.c.blinker_pause_lateral.min_speed = 100.0
+    r.settle_plan(30.0, 30.0, n=100)
+    assert len(r.c.curve_exit_pause_lateral._torque_hist) > 0
+    rec = r.step(30.0, 0.0, 30.0, blinker=True)
+    assert not rec['lat'] and rec['pausedBy'] == 'blinker'      # the reason behind THIS cycle's latActive
+    assert len(r.c.curve_exit_pause_lateral._torque_hist) == 0 and r.c.curve_exit_pause_lateral.plan_active_time == 0.0
 
   def test_log_roundtrip(self):
     r = Rig(3)
