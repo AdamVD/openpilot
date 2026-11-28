@@ -4,6 +4,7 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import math
 import time
 
 import cereal.messaging as messaging
@@ -17,6 +18,7 @@ from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.curve_exit_pause_lateral import CurveExitPauseLateral
+from openpilot.sunnypilot.selfdrive.controls.lib.lat_nudge_yield import LatNudgeYield
 from openpilot.sunnypilot.selfdrive.controls.lib.sharp_turn_pause_lateral import SharpTurnPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 
@@ -30,6 +32,14 @@ class ControlsExt(ModelStateBase):
     self.blinker_pause_lateral = BlinkerPauseLateral()
     self.curve_exit_pause_lateral = CurveExitPauseLateral()
     self.sharp_turn_pause_lateral = SharpTurnPauseLateral()
+
+    # LatNudgeMode (see curve_exit_pause_lateral.py). The plan angle is what the PID tracked on the
+    # previous cycle; it is only a plan while lateral was active (controlsd pins it to the wheel otherwise).
+    self.lat_nudge_yield = LatNudgeYield()
+    self.lat_plan_angle_deg: float = 0.0
+    self.lat_plan_valid: bool = False
+    self.lat_paused_by: str = 'none'
+    self.lat_torque_before_yield: float = 0.0
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
@@ -56,22 +66,50 @@ class ControlsExt(ModelStateBase):
       self.blinker_pause_lateral.get_params()
       self.curve_exit_pause_lateral.get_params()
       self.sharp_turn_pause_lateral.get_params()
+      self.lat_nudge_yield.get_params()
 
       if self.CP.lateralTuning.which() == 'torque':
         self.lat_delay = get_lat_delay(self.params, sm["liveDelay"].lateralDelay)
 
       self._param_update_time = time.monotonic()
 
+  def set_lat_plan(self, lac_log, angle_offset_deg: float, lat_active: bool) -> None:
+    """Remember the angle the PID was asked to hold this cycle, offset-free, for next cycle's pause logic."""
+    desired = getattr(lac_log, 'steeringAngleDesiredDeg', None) if self.CP.lateralTuning.which() == 'pid' else None
+    if lat_active and desired is not None and math.isfinite(desired) and math.isfinite(angle_offset_deg):
+      self.lat_plan_angle_deg = float(desired - angle_offset_deg)
+      self.lat_plan_valid = True
+    else:
+      self.lat_plan_angle_deg = 0.0
+      self.lat_plan_valid = False
+
+  def lat_integrator_hold(self) -> bool:
+    """Freeze the lateral integrator while the yield is taking command away, so it cannot wind up against the driver."""
+    return self.lat_nudge_yield.y > 0.0
+
+  def apply_lat_nudge_yield(self, sm: messaging.SubMaster, lat_active: bool, steer: float) -> float:
+    CS = sm['carState']
+    self.lat_torque_before_yield = float(steer)
+    pause = self.curve_exit_pause_lateral
+    mode = pause.mode if pause.enabled else 0
+    return self.lat_nudge_yield.update(mode, lat_active, pause.label, steer,
+                                       CS.steeringAngleDeg - sm['liveParameters'].angleOffsetDeg, CS.steeringTorque, CS.vEgo)
+
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
     if self.blinker_pause_lateral.update(sm['carState']):
+      self.lat_paused_by = 'blinker'
       return False
 
-    if self.curve_exit_pause_lateral.update(sm['carState'], sm['liveParameters'].angleOffsetDeg, sm.logMonoTime['carState']):
+    if self.curve_exit_pause_lateral.update(sm['carState'], sm['liveParameters'].angleOffsetDeg, sm.logMonoTime['carState'],
+                                            self.lat_plan_angle_deg, self.lat_plan_valid):
+      self.lat_paused_by = 'earlyRelease' if self.curve_exit_pause_lateral.entered_by == 'earlyRelease' else 'curveExit'
       return False
 
     if self.sharp_turn_pause_lateral.update(sm['carState'], sm.logMonoTime['carState']):
+      self.lat_paused_by = 'sharpTurn'
       return False
 
+    self.lat_paused_by = 'none'
     ss_sp = sm['selfdriveStateSP']
     if ss_sp.mads.available:
       return bool(ss_sp.mads.active)
@@ -109,6 +147,19 @@ class ControlsExt(ModelStateBase):
     CC_SP.mads = sm['selfdriveStateSP'].mads
 
     CC_SP.intelligentCruiseButtonManagement = sm['selfdriveStateSP'].intelligentCruiseButtonManagement
+
+    pause = self.curve_exit_pause_lateral
+    ln = CC_SP.latNudge
+    ln.mode = pause.mode
+    ln.label = pause.label
+    ln.armTimer = pause.entry_timer
+    ln.releaseTimer = pause.release_timer
+    ln.pausedBy = self.lat_paused_by
+    ln.yieldFrac = self.lat_nudge_yield.y
+    ln.yieldViolations = min(self.lat_nudge_yield.violations, 0xFFFFFFFF)
+    ln.planAngleDeg = self.lat_plan_angle_deg
+    ln.planValid = self.lat_plan_valid
+    ln.torqueBeforeYield = self.lat_torque_before_yield
 
     return CC_SP
 
