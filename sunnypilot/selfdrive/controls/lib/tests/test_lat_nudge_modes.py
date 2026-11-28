@@ -9,7 +9,8 @@ import pytest
 from cereal import car
 
 from openpilot.sunnypilot.selfdrive.controls.lib.curve_exit_pause_lateral import (
-  CurveExitPauseLateral, sanitize_mode, ENTRY_TIME, RELEASE_GRACE, KEEP_ANGLE, PLAN_RATE_WINDOW, RELEASE_MIN_ACTIVE, RELEASE_TIME, LABEL_MAX_GAP)
+  CurveExitPauseLateral, sanitize_mode, ENTRY_TIME, RELEASE_GRACE, KEEP_ANGLE, PLAN_RATE_WINDOW, RELEASE_MIN_ACTIVE, RELEASE_TIME, LABEL_MAX_GAP,
+  LABEL_MAX_HOLD, HANDS_ON_WINDOW)
 
 DT = 0.01
 SIDES = pytest.mark.parametrize("s", [1, -1], ids=["left", "right"])
@@ -23,8 +24,9 @@ class Rig:
     self.frame = 0
     self.CS = car.CarState.new_message()
 
-  def step(self, angle, torque, rate=0.0, plan=0.0, plan_valid=True, n=1, v=10.0, d_angle=0.0, d_plan=0.0):
+  def step(self, angle, torque, rate=0.0, plan=0.0, plan_valid=True, n=1, v=10.0, d_angle=0.0, d_plan=0.0, model='plan'):
     """n control cycles. d_angle / d_plan are deg/s ramps applied each cycle (for backward-difference rates).
+    model: the model's own (unslewed) angle; by default it equals the tracked plan. None = not available.
     Returns (last decision, True if paused at any cycle, final angle, final plan)."""
     out, ever = False, False
     for _ in range(n):
@@ -33,7 +35,7 @@ class Rig:
       self.CS.steeringAngleDeg = angle
       self.CS.steeringTorque = torque
       self.CS.steeringRateDeg = rate if d_angle == 0.0 else d_angle
-      out = self.p.update(self.CS, 0.0, self.frame, plan, plan_valid)
+      out = self.p.update(self.CS, 0.0, self.frame, plan, plan_valid, plan if model == 'plan' else model)
       ever = ever or out
       angle += d_angle * DT
       plan += d_plan * DT
@@ -62,9 +64,45 @@ class TestLabelAndArming:
   @SIDES
   def test_mode1_nudge_does_not_pause(self, s):
     r = Rig(1)
-    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=33.0 * s, n=300)
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=33.0 * s, n=100)
     assert not ever
     assert r.p.label
+
+  @SIDES
+  def test_mode1_veto_is_time_bounded(self, s):
+    # a push the shipped rule calls an exit, sustained without a break: vetoed for LABEL_MAX_HOLD, then honoured
+    r = Rig(1)
+    n_hold = int((ENTRY_TIME + LABEL_MAX_HOLD) / DT)
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=33.0 * s, n=n_hold - 2)
+    assert not ever
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=33.0 * s, n=5)
+    assert ever and r.p.entered_by == 'curveExit'
+
+  @SIDES
+  def test_mode1_repeated_nudges_never_pause(self, s):
+    # the complaint: nudge, relax, nudge again. Each one gets the full veto; mode 0 drops out on every one.
+    r1, r0 = Rig(1), Rig(0)
+    ever1 = drops0 = 0
+    for _ in range(8):
+      for r in (r1, r0):
+        _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=33.0 * s, n=80)
+        if r is r1:
+          ever1 += ever
+        else:
+          drops0 += ever
+      for r in (r1, r0):
+        r.step(30.0 * s, 0, 0.0, plan=33.0 * s, plan_valid=not r.p.paused, n=int(RELEASE_GRACE / DT) + 30)
+    assert ever1 == 0 and drops0 == 8
+
+  @SIDES
+  def test_mode1_label_flicker_does_not_drop(self, s):
+    r = Rig(1)
+    r.step(30.0 * s, -1500 * s, -20.0 * s, plan=33.0 * s, n=50)
+    # plan dips just inside the wheel for 5 frames (label false), then back
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=29.5 * s, n=5)
+    assert not ever
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=33.0 * s, n=30)
+    assert not ever
 
   @SIDES
   def test_mode1_real_exit_still_pauses(self, s):
@@ -95,9 +133,10 @@ class TestLabelAndArming:
     # ramp fork: the model keeps the turn, the driver steers out of it. Once the wheel is more than
     # LABEL_MAX_GAP outside the plan the push is no longer a nudge and the shipped pause applies again.
     r = Rig(1)
-    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=(30.0 + LABEL_MAX_GAP - 1.0) * s, n=300)
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=(30.0 + LABEL_MAX_GAP - 1.0) * s, n=60)
     assert not ever and r.p.label
-    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=(30.0 + LABEL_MAX_GAP + 1.0) * s, n=arm_frames() + 2)
+    # the shipped timer has been armed all along, so the pause comes as soon as the veto's linger runs out
+    _, ever, *_ = r.step(30.0 * s, -1500 * s, -20.0 * s, plan=(30.0 + LABEL_MAX_GAP + 1.0) * s, n=12)
     assert ever and not r.p.label
 
   @SIDES
@@ -272,11 +311,46 @@ class TestEarlyRelease:
     r = Rig(2)
     self._release_case(r, s, 300, n=int(RELEASE_TIME / DT) + 2)
     assert r.p.paused
-    # hands light, wheel self-returns at 30 deg/s (40 -> ~5 deg); pause lasts the grace, then lateral comes back
-    out, _, angle, _ = r.step(40.0 * s, 150 * s, plan_valid=False, d_angle=-30.0 * s, n=int(RELEASE_GRACE / DT) - 10)
+    # light into-turn hold, wheel self-returns at 30 deg/s (40 -> ~5 deg); pause lasts the grace, then lateral comes back
+    out, _, angle, _ = r.step(40.0 * s, 250 * s, plan_valid=False, d_angle=-30.0 * s, n=int(RELEASE_GRACE / DT) - 10)
     assert out
-    out, *_ = r.step(angle, 0, plan_valid=False, n=12)
+    out, *_ = r.step(angle, 250 * s, plan_valid=False, n=12)
     assert not out
+
+  @SIDES
+  def test_mode2_hands_off_after_release_gives_wheel_back(self, s):
+    r = Rig(2)
+    self._release_case(r, s, 300, n=int(RELEASE_TIME / DT) + 2)
+    assert r.p.paused
+    out, *_ = r.step(40.0 * s, 20 * s, plan_valid=False, n=int(HANDS_ON_WINDOW / DT) - 1)
+    assert out
+    out, *_ = r.step(40.0 * s, 20 * s, plan_valid=False, n=2)
+    assert not out
+
+  @SIDES
+  def test_mode0_driver_pause_ignores_hands_off(self, s):
+    r = Rig(2)
+    r.pause_by_exit(s)      # a driver-forced pause keeps the shipped grace even with hands off
+    out, *_ = r.step(20.0 * s, 0, plan_valid=False, n=int(RELEASE_GRACE / DT) - 2)
+    assert out
+
+  @SIDES
+  def test_mode2_tracked_plan_slew_alone_never_releases(self, s):
+    # lateral long active; the tracked plan runs toward a model that is steady 15 deg inside the wheel
+    # (controlsd's curvature rate limit catching up, e.g. after a re-engage at speed). Not an exit.
+    r = Rig(2)
+    r.step(40.0 * s, 500 * s, plan=40.0 * s, model=25.0 * s, n=100)
+    _, ever, _, plan = r.step(40.0 * s, 500 * s, plan=40.0 * s, d_plan=-30.0 * s, model=25.0 * s, n=50)
+    assert not ever
+    _, ever, *_ = r.step(40.0 * s, 500 * s, plan=plan, model=25.0 * s, n=200)
+    assert not ever
+
+  @SIDES
+  def test_mode2_no_release_without_model(self, s):
+    r = Rig(2)
+    r.step(40.0 * s, 300 * s, plan=40.0 * s, model=None, n=60)
+    _, ever, *_ = r.step(40.0 * s, 300 * s, plan=30.0 * s, d_plan=-40.0 * s, model=None, n=100)
+    assert not ever
 
 
 class TestRobustness:
@@ -337,9 +411,9 @@ class TestRobustness:
       r.CS.steeringAngleDeg = 40.0 * s
       r.CS.steeringTorque = 300 * s
       plan = (40.0 if i < 60 else 30.0 - 0.4 * (i - 60)) * s
-      a = r.p.update(r.CS, 0.0, r.frame, plan, True)
+      a = r.p.update(r.CS, 0.0, r.frame, plan, True, plan)
       t = (r.p.release_timer, r.p.entry_timer, len(r.p._plan_hist))
-      b = r.p.update(r.CS, 0.0, r.frame, plan, True)
+      b = r.p.update(r.CS, 0.0, r.frame, plan, True, plan)
       assert a == b and t == (r.p.release_timer, r.p.entry_timer, len(r.p._plan_hist))
     assert r.p.paused
 

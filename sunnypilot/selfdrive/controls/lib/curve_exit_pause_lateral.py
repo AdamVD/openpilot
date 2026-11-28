@@ -41,11 +41,15 @@ from openpilot.common.realtime import DT_CTRL
 # the pause follows the lateral PLAN instead of only the driver's hands.
 #   0  exactly the behaviour above (every branch below is gated on mode >= 1).
 #   1  an outward push while the plan still wants the turn ("label") is a lane-position nudge,
-#      not an exit: it does not arm the pause. Re-engaging on into-turn torque needs that torque
+#      not an exit: the pause is vetoed -- for at most LABEL_MAX_HOLD, and only while the wheel is
+#      within LABEL_MAX_GAP of the plan, so a driver who really is leaving still gets it. Re-engaging on into-turn torque needs that torque
 #      sustained AND a wheel that is not unwinding (into-turn torque on an unwinding wheel is the
 #      driver retarding a free return, not asking for the curve back).
 #   2  + plan-led early release: when the plan itself is leaving the turn and hands are on the
-#      wheel, enter the same pause before the driver has to push.
+#      wheel, enter the same pause before the driver has to push. "The plan" must be both what the
+#      PID is tracking and the model's own unslewed output: after any lateral off->on controlsd slews
+#      the tracked plan from the wheel to the model, and that slew alone is not the road straightening.
+#      Hands coming off ends such a pause at once.
 #   3  + yield on a nudge (lat_nudge_yield.py); no extra behaviour in this class.
 # The plan angle is pidState.steeringAngleDesiredDeg - angleOffsetDeg from the previous control
 # cycle and is only valid if lateral was active then (controlsd pins it to the wheel otherwise).
@@ -65,6 +69,8 @@ RESUME_TORQUE = 400    # counts back INTO the turn -> resume immediately (driver
 # --- LatNudgeMode >= 1 ---
 LABEL_PLAN_RATE = 10.0    # deg/s; plan unwinding slower than this still wants the turn
 LABEL_MAX_GAP = 15.0      # deg; a wheel pushed further than this outside the plan is the driver leaving, not nudging
+LABEL_MAX_HOLD = 1.0      # s; longest the label may veto a pause the shipped rule has already armed
+LABEL_LINGER = 0.1        # s; the veto survives this long after the label was last true (no drop on a one-frame flicker)
 PLAN_RATE_WINDOW = 0.2    # s, backward difference for the plan unwind rate
 WHEEL_RATE_WINDOW = 0.1   # s, backward difference for the wheel unwind rate (resume rule)
 RESUME_TIME = 0.15        # s the into-turn torque must be sustained before lateral resumes
@@ -125,6 +131,9 @@ class CurveExitPauseLateral:
     self.release_timer = 0.0
     self.resume_timer = 0.0
     self.plan_active_time = 0.0   # s the plan has been continuously valid (lateral active)
+    self.veto_timer = 0.0         # s the label has been holding off an armed pause
+    self.label_linger = 0.0
+    self._model_hist: deque[float] = deque(maxlen=int(round(PLAN_RATE_WINDOW / dt)) + 1)
     self._angle_hist: deque[float] = deque(maxlen=int(round(WHEEL_RATE_WINDOW / dt)) + 1)
     self._plan_hist: deque[float] = deque(maxlen=int(round(PLAN_RATE_WINDOW / dt)) + 1)
     self._torque_hist: deque[float] = deque(maxlen=int(round(HANDS_ON_WINDOW / dt)))
@@ -145,9 +154,12 @@ class CurveExitPauseLateral:
     self._angle_hist.clear()
     self._plan_hist.clear()
     self._torque_hist.clear()
+    self._model_hist.clear()
     self.plan_active_time = 0.0
     self.release_timer = 0.0
     self.resume_timer = 0.0
+    self.veto_timer = 0.0
+    self.label_linger = 0.0
     self.label = False
 
   def _clear_nudge_state(self) -> None:
@@ -155,8 +167,11 @@ class CurveExitPauseLateral:
     self.entered_by = 'none'
     self.release_timer = 0.0
     self.resume_timer = 0.0
+    self.veto_timer = 0.0
+    self.label_linger = 0.0
 
-  def update(self, CS, angle_offset_deg: float, frame_time: int, plan_angle_deg: float = 0.0, plan_valid: bool = False) -> bool:
+  def update(self, CS, angle_offset_deg: float, frame_time: int, plan_angle_deg: float = 0.0, plan_valid: bool = False,
+             model_angle_deg: float | None = None) -> bool:
     if not self.enabled:
       self.paused = False
       self.entry_timer = 0.0
@@ -182,6 +197,13 @@ class CurveExitPauseLateral:
     else:
       self._plan_hist.clear()
       self.plan_active_time = 0.0
+    if model_angle_deg is not None:
+      self._model_hist.append(model_angle_deg)
+    else:
+      self._model_hist.clear()
+    model_unwind = None
+    if len(self._model_hist) == self._model_hist.maxlen:
+      model_unwind = -(self._model_hist[-1] - self._model_hist[0]) * sgn / PLAN_RATE_WINDOW
     wheel_unwind = None
     if len(self._angle_hist) == self._angle_hist.maxlen:
       wheel_unwind = -(self._angle_hist[-1] - self._angle_hist[0]) * sgn / WHEEL_RATE_WINDOW
@@ -197,17 +219,25 @@ class CurveExitPauseLateral:
     if not self.paused:
       arming = (torque_to_center > ENTRY_TORQUE and abs(angle) > ENTRY_ANGLE and
                 unwind_rate > ENTRY_RATE and MIN_SPEED < CS.vEgo < MAX_SPEED)
-      if self.label:
-        arming = False
       self.entry_timer = min(self.entry_timer + self.dt, ENTRY_TIME) if arming else \
                          max(self.entry_timer - ENTRY_LEAK * self.dt, 0.0)
-      if self.entry_timer >= ENTRY_TIME:
+      # The entry timer runs exactly as shipped in every mode. In mode >= 1 a pause it has armed is
+      # vetoed while the push is a nudge by the label, for a bounded time.
+      self.label_linger = LABEL_LINGER if self.label else max(self.label_linger - self.dt, 0.0)
+      if self.entry_timer <= 0.0:
+        self.veto_timer = 0.0
+      veto = False
+      if self.entry_timer >= ENTRY_TIME and self.label_linger > 0.0 and self.veto_timer < LABEL_MAX_HOLD - _EPS:
+        veto = True
+        self.veto_timer += self.dt
+      if self.entry_timer >= ENTRY_TIME and not veto:
         self.paused = True
         self.grace_timer = RELEASE_GRACE
         self.entered_by = 'curveExit'
 
       if self.mode >= 2 and not self.paused:
         releasing = (plan_unwind is not None and self.plan_active_time >= RELEASE_MIN_ACTIVE - _EPS and
+                     model_unwind is not None and model_unwind > RELEASE_PLAN_RATE and
                      abs(angle) > RELEASE_ANGLE and MIN_SPEED < CS.vEgo < MAX_SPEED and
                      (angle - plan_angle_deg) * sgn > RELEASE_ERR and plan_unwind > RELEASE_PLAN_RATE)
         self.release_timer = self.release_timer + self.dt if releasing else 0.0
@@ -228,11 +258,16 @@ class CurveExitPauseLateral:
       else:
         resume_into_turn = -torque_to_center > RESUME_TORQUE
       self.grace_timer = RELEASE_GRACE if maintaining else self.grace_timer - self.dt
-      if resume_into_turn or self.grace_timer <= 0.0:
+      # an early release is only for a driver who is steering; hands gone -> give the wheel straight back
+      hands_gone = (self.mode >= 2 and self.entered_by == 'earlyRelease' and
+                    len(self._torque_hist) == self._torque_hist.maxlen and max(self._torque_hist) <= HANDS_ON_TORQUE)
+      if resume_into_turn or self.grace_timer <= 0.0 or hands_gone:
         self.paused = False
         self.entry_timer = 0.0
         self.entered_by = 'none'
         self.release_timer = 0.0
         self.resume_timer = 0.0
+        self.veto_timer = 0.0
+        self.label_linger = 0.0
 
     return self.paused

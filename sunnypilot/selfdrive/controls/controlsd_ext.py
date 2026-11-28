@@ -83,6 +83,18 @@ class ControlsExt(ModelStateBase):
       self.lat_plan_angle_deg = 0.0
       self.lat_plan_valid = False
 
+  def lat_model_angle_deg(self, sm: messaging.SubMaster) -> float | None:
+    """The model's own desired steering angle (offset-free), before controlsd's curvature rate limit and
+    regardless of whether lateral is active. None when it cannot be computed."""
+    VM = getattr(self, 'VM', None)
+    if VM is None or not sm.valid['modelV2']:
+      return None
+    try:
+      angle = math.degrees(VM.get_steer_from_curvature(-sm['modelV2'].action.desiredCurvature, sm['carState'].vEgo, sm['liveParameters'].roll))
+    except Exception:
+      return None
+    return float(angle) if math.isfinite(angle) else None
+
   def lat_integrator_hold(self) -> bool:
     """Freeze the lateral integrator while the yield is taking command away, so it cannot wind up against the driver.
     It rides on the controller's steer_limited_by_safety input, so the steer-saturated timer is paused too
@@ -104,7 +116,7 @@ class ControlsExt(ModelStateBase):
       return False
 
     if self.curve_exit_pause_lateral.update(sm['carState'], sm['liveParameters'].angleOffsetDeg, sm.logMonoTime['carState'],
-                                            self.lat_plan_angle_deg, self.lat_plan_valid):
+                                            self.lat_plan_angle_deg, self.lat_plan_valid, self.lat_model_angle_deg(sm)):
       self.lat_paused_by = 'earlyRelease' if self.curve_exit_pause_lateral.entered_by == 'earlyRelease' else 'curveExit'
       return False
 

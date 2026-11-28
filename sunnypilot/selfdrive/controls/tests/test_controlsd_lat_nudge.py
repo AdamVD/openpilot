@@ -144,7 +144,7 @@ class TestControlsLatNudge:
   def test_mode1_nudge_keeps_lateral_and_torque(self, s):
     r = Rig(1)
     r.settle_plan(30.0 * s, 35.0 * s)
-    recs = [r.step(30.0 * s, NUDGE['torque'] * s, 35.0 * s, rate=NUDGE['rate'] * s) for _ in range(300)]
+    recs = [r.step(30.0 * s, NUDGE['torque'] * s, 35.0 * s, rate=NUDGE['rate'] * s) for _ in range(100)]
     assert all(x['lat'] and x['pausedBy'] == 'none' for x in recs)
     assert all(x['u'] == x['before'] for x in recs)      # no yield below mode 3
     assert recs[-1]['u'] * s > 0.5
@@ -153,7 +153,7 @@ class TestControlsLatNudge:
   def test_mode3_nudge_yields_without_dropping(self, s):
     r = Rig(3)
     base = r.settle_plan(30.0 * s, 35.0 * s)
-    recs = [r.step(30.0 * s, NUDGE['torque'] * s, 35.0 * s, rate=NUDGE['rate'] * s) for _ in range(300)]
+    recs = [r.step(30.0 * s, NUDGE['torque'] * s, 35.0 * s, rate=NUDGE['rate'] * s) for _ in range(110)]
     assert all(x['lat'] for x in recs)
     want_y = (1500 - 450) / 1500
     assert recs[-1]['y'] == pytest.approx(want_y, abs=0.02)
@@ -174,11 +174,11 @@ class TestControlsLatNudge:
   def test_mode2_early_release_and_plan_goes_invalid(self, s):
     r = Rig(2)
     r.settle_plan(40.0 * s, 40.0 * s)
-    # the model straightens out; driver still holding the wheel at 40 deg with light into-turn torque
-    recs = [r.step(40.0 * s, 300.0 * s, 0.0) for _ in range(200)]
+    # the model straightens out over 1 s; driver still holding the wheel at 40 deg with light into-turn torque
+    recs = [r.step(40.0 * s, 300.0 * s, max(40.0 - 0.4 * k, 0.0) * s) for k in range(200)]
     first_off = next(i for i, x in enumerate(recs) if not x['lat'])
     assert recs[first_off]['pausedBy'] == 'earlyRelease'
-    assert first_off >= 9                          # needed the 0.1 s sustain, not instant
+    assert first_off >= 20                         # needed model + tracked plan history and the 0.1 s sustain
     nxt = recs[first_off + 1]
     assert not nxt['planValid'] and nxt['u'] == 0.0
     # driver keeps holding lightly into the turn (< RESUME_TORQUE): one release, grace, one resume -- no chatter
@@ -189,7 +189,24 @@ class TestControlsLatNudge:
   def test_mode1_no_early_release(self, s):
     r = Rig(1)
     r.settle_plan(40.0 * s, 40.0 * s)
-    assert all(r.step(40.0 * s, 300.0 * s, 0.0)['lat'] for _ in range(200))
+    assert all(r.step(40.0 * s, 300.0 * s, max(40.0 - 0.4 * k, 0.0) * s)['lat'] for k in range(200))
+
+  @SIDES
+  def test_mode2_reengage_in_a_curve_does_not_cycle(self, s):
+    # control-safety review F1: wheel held at 35 deg at 15 m/s, model steady at straight, driver holding lightly.
+    # Lateral is cycled off and on (the gesture, a blinker): the tracked plan slews from the wheel to the model
+    # for well over 0.5 s at this speed. That slew must not release the rack again and again.
+    r = Rig(2)
+    for _ in range(100):
+      r.step(35.0 * s, 250.0 * s, 0.0, v=15.0)
+    r.c.sm['selfdriveStateSP'].mads.active = False
+    for _ in range(50):
+      r.step(35.0 * s, 250.0 * s, 0.0, v=15.0)
+    r.c.sm['selfdriveStateSP'].mads.active = True
+    recs = [r.step(35.0 * s, 250.0 * s, 0.0, v=15.0) for _ in range(1500)]
+    lat = [x['lat'] for x in recs]
+    assert sum(a != b for a, b in zip(lat, lat[1:], strict=False)) == 0 and all(lat)
+    assert not any(x['pausedBy'] == 'earlyRelease' for x in recs)
 
   def test_modes_0_and_1_identical_without_driver_torque(self):
     # a hands-off drive through a curve and back must not depend on the mode at all
