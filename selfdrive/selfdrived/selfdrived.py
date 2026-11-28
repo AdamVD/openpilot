@@ -31,6 +31,7 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.cruise_helpers import CruiseHelper
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.lat_nudge_gesture import LatNudgeGesture
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -173,6 +174,7 @@ class SelfdriveD(CruiseHelper):
     self.icbm = IntelligentCruiseButtonManagement(self.CP, self.CP_SP)
 
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
+    self.lat_nudge_gesture = LatNudgeGesture(self.params)
 
     CruiseHelper.__init__(self, self.CP)
 
@@ -454,6 +456,9 @@ class SelfdriveD(CruiseHelper):
       self.events.remove(EventName.canBusMissing)
 
     CruiseHelper.update(self, CS, self.events_sp, self.experimental_mode)
+
+    # four quick LKAS presses step LatNudgeMode and show it on screen (logs/alert only, no control state)
+    self.lat_nudge_gesture.update(CS, self.events_sp, time.monotonic())
 
     # decrement personality on distance button press
     if self.CP.openpilotLongitudinalControl:

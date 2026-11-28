@@ -72,6 +72,15 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
 
 
+def lat_nudge_mode_alert(mode: int, what: str) -> Alert:
+  # comma four: a first line of <= 12 characters is drawn large with the second line under it
+  return Alert(
+    f"Steer mode {mode}",
+    what,
+    AlertStatus.normal, AlertSize.mid,
+    Priority.MID, VisualAlert.none, AudibleAlert.none, 2.5)
+
+
 class EventsSP(EventsBase):
   def __init__(self):
     super().__init__()
@@ -242,5 +251,21 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "",
       AlertStatus.normal, AlertSize.none,
       Priority.MID, VisualAlert.none, AudibleAlert.prompt, 3.),
+  },
+
+  # LatNudgeMode changed by the 4x LKAS gesture (lat_nudge_gesture.py). PERMANENT so it shows whatever
+  # the engagement state; MID so it is not hidden by the LOW "Automatic Lane Centering is OFF" text the
+  # same press can raise (that alert keeps its own chime only if it wins; ties go to the older alert).
+  EventNameSP.latNudgeMode0: {
+    ET.PERMANENT: lat_nudge_mode_alert(0, "stock"),
+  },
+  EventNameSP.latNudgeMode1: {
+    ET.PERMANENT: lat_nudge_mode_alert(1, "nudge hold"),
+  },
+  EventNameSP.latNudgeMode2: {
+    ET.PERMANENT: lat_nudge_mode_alert(2, "nudge hold + early release"),
+  },
+  EventNameSP.latNudgeMode3: {
+    ET.PERMANENT: lat_nudge_mode_alert(3, "nudge yield + early release"),
   },
 }

@@ -174,15 +174,11 @@ class TestControlsLatNudge:
   def test_mode2_early_release_and_plan_goes_invalid(self, s):
     r = Rig(2)
     r.settle_plan(40.0 * s, 40.0 * s)
-    fired = None
-    for k in range(200):
-      # the model straightens out; driver still holding the wheel at 40 deg with light into-turn torque
-      rec = r.step(40.0 * s, 300.0 * s, 0.0)
-      if not rec['lat']:
-        fired = rec
-        break
-    assert fired is not None and fired['pausedBy'] == 'earlyRelease'
-    assert k > 10                                  # needed plan history + sustain, not instant
+    # the model straightens out; driver still holding the wheel at 40 deg with light into-turn torque
+    recs = [r.step(40.0 * s, 300.0 * s, 0.0) for _ in range(200)]
+    first_off = next(i for i, x in enumerate(recs) if not x['lat'])
+    assert recs[first_off]['pausedBy'] == 'earlyRelease'
+    assert first_off > 10                          # needed plan history + sustain, not instant
     nxt = r.step(40.0 * s, 300.0 * s, 0.0)
     assert not nxt['planValid'] and nxt['u'] == 0.0
 
