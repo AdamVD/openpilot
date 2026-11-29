@@ -93,7 +93,7 @@ CATCH_PAST = 1.0          # deg; wheel this far INSIDE the model's angle -> the 
                           # has, lateral takes it from here (not while the two are still unwinding together)
 CATCH_RATE = 15.0         # deg/s; a free return slower than this has run out -> lateral takes it from here
 CATCH_MIN_TIME = 0.3      # s an early release lasts at least (the wheel needs ~0.2 s to start moving)
-RELEASE_REARM = 2.0       # s after such a catch before another early release (no release/catch cycling down a long unwind)
+RELEASE_REARM = 2.0       # s after an early release ends, however it ended, before another one (no cycling down a long unwind)
 
 MAX_MODE = 3
 _EPS = 1e-9
@@ -281,7 +281,8 @@ class CurveExitPauseLateral:
       # an early release is only for a driver who is steering; hands gone -> give the wheel straight back
       hands_gone = (self.mode >= 2 and self.entered_by == 'earlyRelease' and
                     len(self._torque_hist) == self._torque_hist.maxlen and max(self._torque_hist) <= HANDS_ON_TORQUE)
-      # ... and so does the wheel arriving at the model's plan, or the free return stalling short of it. Not while
+      # ... and so does the wheel getting to the far side of the model's plan (seen from the side the pause began
+      # on: inside it, or past it after crossing centre), or the free return stalling short of it. Not while
       # the driver is still pushing toward centre: then they are steering the exit and the shipped rules apply.
       self.pause_time += self.dt
       caught = False
@@ -289,9 +290,9 @@ class CurveExitPauseLateral:
           torque_to_center <= KEEP_TORQUE and model_angle_deg is not None and len(self._angle_hist) == self._angle_hist.maxlen):
         side_unwind = -(self._angle_hist[-1] - self._angle_hist[0]) * self.pause_side / WHEEL_RATE_WINDOW
         caught = (model_angle_deg - angle) * self.pause_side >= CATCH_PAST or side_unwind <= CATCH_RATE
-      if caught:
-        self.release_block = RELEASE_REARM
       if resume_into_turn or self.grace_timer <= 0.0 or hands_gone or caught:
+        if self.entered_by == 'earlyRelease':
+          self.release_block = RELEASE_REARM   # however it ended: no release -> resume -> release cycling
         self.paused = False
         self.entry_timer = 0.0
         self.entered_by = 'none'

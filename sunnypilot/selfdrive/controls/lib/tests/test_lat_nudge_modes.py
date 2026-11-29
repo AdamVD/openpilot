@@ -240,7 +240,7 @@ class TestEarlyRelease:
   def test_mode2_release_recatch_does_not_chatter(self, s):
     # the reviewer's loop: release -> driver holds into the turn -> resume -> plan slews in again -> release ...
     r = Rig(2)
-    self._release_case(r, s, 500, n=35)
+    self._release_case(r, s, 500, n=int(RELEASE_TIME / DT) + 2)
     assert r.p.paused
     edges, prev = 0, True
     for _ in range(6):
@@ -449,6 +449,16 @@ class TestPlanLedResume:
     r.step(40.0 * s, 300 * s, plan=40.0 * s, n=30)
     _, ever, *_ = r.step(40.0 * s, 300 * s, plan=30.0 * s, d_plan=-40.0 * s, n=40)
     assert ever
+
+  @SIDES
+  def test_no_second_release_after_an_into_turn_resume(self, s):
+    # review finding: an early release ended by the into-turn pull must also start the rearm block
+    r = self._released(s)
+    out, *_ = r.step(40.0 * s, 600 * s, plan_valid=False, model=45.0 * s, n=int(RESUME_TIME / DT) + 3)
+    assert not out and r.p.release_block > RELEASE_REARM - 0.1
+    r.step(40.0 * s, 600 * s, plan=40.0 * s, n=60)
+    _, ever, *_ = r.step(40.0 * s, 600 * s, plan=30.0 * s, d_plan=-40.0 * s, n=60)
+    assert not ever
 
   @pytest.mark.parametrize("mode", [1, 2, 3])
   @SIDES
