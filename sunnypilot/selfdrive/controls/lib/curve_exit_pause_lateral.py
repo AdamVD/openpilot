@@ -43,13 +43,15 @@ from openpilot.common.realtime import DT_CTRL
 #   1  an outward push while the plan still wants the turn ("label") is a lane-position nudge,
 #      not an exit: the pause is vetoed -- for at most LABEL_MAX_HOLD, and only while the wheel is
 #      within LABEL_MAX_GAP of the plan, so a driver who really is leaving still gets it. Re-engaging on into-turn torque needs that torque
-#      sustained AND a wheel that is not unwinding (into-turn torque on an unwinding wheel is the
-#      driver retarding a free return, not asking for the curve back).
+#      sustained AND either a wheel that is not unwinding or a model plan that wants at least as much turn
+#      as the wheel has (into-turn torque on an unwinding wheel that is still outside the plan is the driver
+#      retarding a free return; inside the plan it is the driver asking for the curve back).
 #   2  + plan-led early release: when the plan itself is leaving the turn and hands are on the
 #      wheel, enter the same pause before the driver has to push. "The plan" must be both what the
 #      PID is tracking and the model's own unslewed output: after any lateral off->on controlsd slews
 #      the tracked plan from the wheel to the model, and that slew alone is not the road straightening.
-#      Hands coming off ends such a pause at once.
+#      Hands coming off ends such a pause at once. So does the wheel passing inside the model's plan, or the free
+#      return running out of speed: the release exists to let the wheel self-return, not to wait for centre.
 #   3  + yield on a nudge (lat_nudge_yield.py); no extra behaviour in this class.
 # The plan angle is pidState.steeringAngleDesiredDeg - angleOffsetDeg from the previous control
 # cycle and is only valid if lateral was active then (controlsd pins it to the wheel otherwise).
@@ -85,6 +87,13 @@ HANDS_ON_WINDOW = 0.3     # s
 RELEASE_MIN_ACTIVE = 0.5  # s lateral must have been continuously active. On (re)engage controlsd slews the plan from
                           # the wheel to the model at 50-190 deg/s; that slew is not the plan leaving the turn, and
                           # reading it as one makes a release -> resume -> release loop.
+# Ending an early release (first drive 2026-11-28: the pause ran until the wheel was back at centre, 0.95-2.8 s,
+# while the model still wanted 10-20 deg; the wheel met the model's angle 0.4-0.6 s in).
+CATCH_PAST = 1.0          # deg; wheel this far INSIDE the model's angle -> the plan now wants more turn than the wheel
+                          # has, lateral takes it from here (not while the two are still unwinding together)
+CATCH_RATE = 15.0         # deg/s; a free return slower than this has run out -> lateral takes it from here
+CATCH_MIN_TIME = 0.3      # s an early release lasts at least (the wheel needs ~0.2 s to start moving)
+RELEASE_REARM = 2.0       # s after such a catch before another early release (no release/catch cycling down a long unwind)
 
 MAX_MODE = 3
 _EPS = 1e-9
@@ -132,6 +141,9 @@ class CurveExitPauseLateral:
     self.resume_timer = 0.0
     self.plan_active_time = 0.0   # s the plan has been continuously valid (lateral active)
     self.veto_timer = 0.0         # s the label has been holding off an armed pause
+    self.pause_time = 0.0         # s the current pause has lasted
+    self.pause_side = 0.0         # sign of the wheel angle when the pause began
+    self.release_block = 0.0      # s left before another early release is allowed
     self.label_linger = 0.0
     self._model_hist: deque[float] = deque(maxlen=int(round(PLAN_RATE_WINDOW / dt)) + 1)
     self._angle_hist: deque[float] = deque(maxlen=int(round(WHEEL_RATE_WINDOW / dt)) + 1)
@@ -216,6 +228,8 @@ class CurveExitPauseLateral:
     self.label = bool(self.mode >= 1 and sgn != 0.0 and plan_unwind is not None and
                       0.0 <= (plan_angle_deg - angle) * sgn <= LABEL_MAX_GAP and plan_unwind < LABEL_PLAN_RATE)
 
+    self.release_block = max(self.release_block - self.dt, 0.0)
+
     if not self.paused:
       arming = (torque_to_center > ENTRY_TORQUE and abs(angle) > ENTRY_ANGLE and
                 unwind_rate > ENTRY_RATE and MIN_SPEED < CS.vEgo < MAX_SPEED)
@@ -234,6 +248,8 @@ class CurveExitPauseLateral:
         self.paused = True
         self.grace_timer = RELEASE_GRACE
         self.entered_by = 'curveExit'
+        self.pause_time = 0.0
+        self.pause_side = sgn
 
       if self.mode >= 2 and not self.paused:
         releasing = (plan_unwind is not None and self.plan_active_time >= RELEASE_MIN_ACTIVE - _EPS and
@@ -242,10 +258,12 @@ class CurveExitPauseLateral:
                      (angle - plan_angle_deg) * sgn > RELEASE_ERR and plan_unwind > RELEASE_PLAN_RATE)
         self.release_timer = self.release_timer + self.dt if releasing else 0.0
         hands_on = len(self._torque_hist) == self._torque_hist.maxlen and max(self._torque_hist) > HANDS_ON_TORQUE
-        if self.release_timer >= RELEASE_TIME - _EPS and hands_on:
+        if self.release_timer >= RELEASE_TIME - _EPS and hands_on and self.release_block <= 0.0:
           self.paused = True
           self.grace_timer = RELEASE_GRACE
           self.entered_by = 'earlyRelease'
+          self.pause_time = 0.0
+          self.pause_side = sgn
           self.release_timer = 0.0
       else:
         self.release_timer = 0.0
@@ -254,15 +272,26 @@ class CurveExitPauseLateral:
       maintaining = torque_to_center > KEEP_TORQUE and abs(angle) > KEEP_ANGLE
       if self.mode >= 1:
         self.resume_timer = self.resume_timer + self.dt if -torque_to_center > RESUME_TORQUE else 0.0
+        plan_wants_more = model_angle_deg is not None and (model_angle_deg - angle) * sgn >= 0.0
         resume_into_turn = (self.resume_timer >= RESUME_TIME - _EPS and
-                            wheel_unwind is not None and wheel_unwind <= RESUME_MAX_UNWIND)
+                            ((wheel_unwind is not None and wheel_unwind <= RESUME_MAX_UNWIND) or plan_wants_more))
       else:
         resume_into_turn = -torque_to_center > RESUME_TORQUE
       self.grace_timer = RELEASE_GRACE if maintaining else self.grace_timer - self.dt
       # an early release is only for a driver who is steering; hands gone -> give the wheel straight back
       hands_gone = (self.mode >= 2 and self.entered_by == 'earlyRelease' and
                     len(self._torque_hist) == self._torque_hist.maxlen and max(self._torque_hist) <= HANDS_ON_TORQUE)
-      if resume_into_turn or self.grace_timer <= 0.0 or hands_gone:
+      # ... and so does the wheel arriving at the model's plan, or the free return stalling short of it. Not while
+      # the driver is still pushing toward centre: then they are steering the exit and the shipped rules apply.
+      self.pause_time += self.dt
+      caught = False
+      if (self.mode >= 2 and self.entered_by == 'earlyRelease' and self.pause_time >= CATCH_MIN_TIME - _EPS and
+          torque_to_center <= KEEP_TORQUE and model_angle_deg is not None and len(self._angle_hist) == self._angle_hist.maxlen):
+        side_unwind = -(self._angle_hist[-1] - self._angle_hist[0]) * self.pause_side / WHEEL_RATE_WINDOW
+        caught = (model_angle_deg - angle) * self.pause_side >= CATCH_PAST or side_unwind <= CATCH_RATE
+      if caught:
+        self.release_block = RELEASE_REARM
+      if resume_into_turn or self.grace_timer <= 0.0 or hands_gone or caught:
         self.paused = False
         self.entry_timer = 0.0
         self.entered_by = 'none'

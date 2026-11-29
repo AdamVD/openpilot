@@ -10,7 +10,7 @@ from cereal import car
 
 from openpilot.sunnypilot.selfdrive.controls.lib.curve_exit_pause_lateral import (
   CurveExitPauseLateral, sanitize_mode, ENTRY_TIME, RELEASE_GRACE, KEEP_ANGLE, PLAN_RATE_WINDOW, RELEASE_MIN_ACTIVE, RELEASE_TIME, LABEL_MAX_GAP,
-  LABEL_MAX_HOLD, HANDS_ON_WINDOW)
+  LABEL_MAX_HOLD, HANDS_ON_WINDOW, CATCH_MIN_TIME, RELEASE_REARM, RESUME_TIME)
 
 DT = 0.01
 SIDES = pytest.mark.parametrize("s", [1, -1], ids=["left", "right"])
@@ -339,9 +339,10 @@ class TestEarlyRelease:
     r = Rig(2)
     self._release_case(r, s, 300, n=int(RELEASE_TIME / DT) + 2)
     assert r.p.paused
-    out, *_ = r.step(40.0 * s, 20 * s, plan_valid=False, n=int(HANDS_ON_WINDOW / DT) - 1)
+    # model=None: only the hands-off rule can end it (with a model, the stalled wheel is also caught at 0.3 s)
+    out, *_ = r.step(40.0 * s, 20 * s, plan_valid=False, model=None, n=int(HANDS_ON_WINDOW / DT) - 1)
     assert out
-    out, *_ = r.step(40.0 * s, 20 * s, plan_valid=False, n=2)
+    out, *_ = r.step(40.0 * s, 20 * s, plan_valid=False, model=None, n=2)
     assert not out
 
   @SIDES
@@ -368,6 +369,107 @@ class TestEarlyRelease:
     r.step(40.0 * s, 300 * s, plan=40.0 * s, model=None, n=60)
     _, ever, *_ = r.step(40.0 * s, 300 * s, plan=30.0 * s, d_plan=-40.0 * s, model=None, n=100)
     assert not ever
+
+
+class TestPlanLedResume:
+  """2026-11-28 first drive: an early release held lateral off until the wheel was back at centre (0.95-2.8 s) while
+  the plan still wanted 10-20 deg, and an into-turn pull of 1000+ counts could not get the curve back while the wheel
+  was falling away (it lost 30-40 deg). Both now follow the model's plan."""
+
+  def _released(self, s):
+    r = Rig(2)
+    TestEarlyRelease()._release_case(r, s, 300, n=int(RELEASE_TIME / DT) + 2)
+    assert r.p.paused and r.p.entered_by == 'earlyRelease'
+    return r
+
+  def _free_return(self, r, s, n, wheel0=40.0, wheel_rate=80.0, model0=28.0, model_rate=40.0, torque=250, stall_at=None):
+    """Paused: wheel self-returns, model keeps unwinding. Returns the frame index of the resume (None if none)."""
+    ang, mdl = wheel0, model0
+    for k in range(n):
+      out, *_ = r.step(ang * s, torque * s, plan_valid=False, model=mdl * s)
+      if not out:
+        return k
+      if stall_at is None or ang > stall_at:
+        ang -= wheel_rate * DT
+      mdl -= model_rate * DT
+    return None
+
+  @SIDES
+  def test_resumes_when_wheel_reaches_plan(self, s):
+    r = self._released(s)
+    k = self._free_return(r, s, 200)       # wheel 40 @ 80 deg/s, model 28 @ 40 deg/s: wheel is 1 deg inside after 0.325 s
+    assert k is not None and 30 <= k <= 36
+
+  @SIDES
+  def test_wheel_and_plan_unwinding_together_stay_released(self, s):
+    r = self._released(s)
+    # wheel tracks 2 deg outside the plan all the way down at 40 deg/s: nothing for lateral to do yet
+    k = self._free_return(r, s, 80, wheel0=40.0, wheel_rate=40.0, model0=38.0)
+    assert k is None
+
+  @SIDES
+  def test_no_catch_before_min_time(self, s):
+    r = self._released(s)
+    # wheel already at the model the moment the pause starts: still wait CATCH_MIN_TIME (no one-frame blip)
+    k = self._free_return(r, s, 200, wheel0=30.0, wheel_rate=40.0, model0=33.0)
+    assert k is not None and k >= int(CATCH_MIN_TIME / DT) - 5
+
+  @SIDES
+  def test_resumes_when_free_return_runs_out(self, s):
+    r = self._released(s)
+    # the plan runs ahead of the wheel the whole way (S-bend); the wheel stalls at 12 deg
+    k = self._free_return(r, s, 300, wheel_rate=60.0, model0=25.0, model_rate=60.0, stall_at=12.0)
+    stall_frame = int((40.0 - 12.0) / 60.0 / DT)
+    assert k is not None and stall_frame <= k <= stall_frame + 20
+
+  @SIDES
+  def test_driver_pushing_out_holds_the_pause(self, s):
+    r = self._released(s)
+    # wheel 3 deg inside the model and returning with it, 300 counts toward centre: the driver is steering the exit
+    k = self._free_return(r, s, 60, wheel_rate=40.0, model0=43.0, torque=-300)
+    assert k is None
+    # the same return with the push gone is caught
+    r = self._released(s)
+    assert self._free_return(r, s, 60, wheel_rate=40.0, model0=43.0, torque=250) is not None
+
+  @SIDES
+  def test_driver_forced_pause_is_not_caught(self, s):
+    r = Rig(2)
+    r.pause_by_exit(s)
+    out, *_ = r.step(20.0 * s, 0, plan_valid=False, model=20.0 * s, n=int(RELEASE_GRACE / DT) - 2)
+    assert out            # shipped grace, though the wheel sits on the plan
+
+  @SIDES
+  def test_no_second_release_right_after_a_catch(self, s):
+    r = self._released(s)
+    assert self._free_return(r, s, 200, wheel0=60.0, model0=48.0) is not None
+    # lateral is back; the plan keeps leaving with the wheel 10 deg behind it: no new release inside RELEASE_REARM
+    _, ever, *_ = r.step(40.0 * s, 300 * s, plan=30.0 * s, d_plan=-40.0 * s, n=int(RELEASE_REARM / DT) - 5)
+    assert not ever
+    r.step(40.0 * s, 300 * s, plan=40.0 * s, n=30)
+    _, ever, *_ = r.step(40.0 * s, 300 * s, plan=30.0 * s, d_plan=-40.0 * s, n=40)
+    assert ever
+
+  @pytest.mark.parametrize("mode", [1, 2, 3])
+  @SIDES
+  def test_into_turn_pull_resumes_on_a_falling_wheel_when_plan_wants_more(self, s, mode):
+    r = Rig(mode)
+    r.pause_by_exit(s)
+    # wheel falling away at 100 deg/s, driver pulling 1300 into the turn, model wants 10 deg more turn than the wheel has
+    ang = 70.0
+    for k in range(60):
+      out, *_ = r.step(ang * s, 1300 * s, plan_valid=False, model=(ang + 10.0) * s)
+      if not out:
+        break
+      ang -= 100.0 * DT
+    assert not out and k <= int(RESUME_TIME / DT) + 2
+
+  @SIDES
+  def test_into_turn_pull_on_a_falling_wheel_still_waits_when_plan_wants_less(self, s):
+    r = Rig(1)
+    r.pause_by_exit(s)
+    _, _, angle, _ = r.step(60.0 * s, 600 * s, d_angle=-30.0 * s, model=20.0 * s, n=50)
+    assert r.p.paused
 
 
 class TestRobustness:
@@ -422,6 +524,7 @@ class TestRobustness:
   @SIDES
   def test_same_frame_double_call(self, s):
     r = Rig(2)
+    ever = False
     for i in range(120):
       r.frame += 1
       r.CS.vEgo = 10.0
@@ -432,7 +535,8 @@ class TestRobustness:
       t = (r.p.release_timer, r.p.entry_timer, len(r.p._plan_hist))
       b = r.p.update(r.CS, 0.0, r.frame, plan, True, plan)
       assert a == b and t == (r.p.release_timer, r.p.entry_timer, len(r.p._plan_hist))
-    assert r.p.paused
+      ever = ever or a
+    assert ever
 
   def test_params_garbage_reads_as_mode0(self):
     p = CurveExitPauseLateral(dt=DT)
