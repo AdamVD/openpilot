@@ -253,6 +253,16 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.MID, VisualAlert.none, AudibleAlert.prompt, 3.),
   },
 
+  # The rack has locked LKAS out (Odyssey, STEER_STATUS 3 at speed). Lateral is already off through
+  # carState.steerFaultTemporary and returns by itself about 1 s later; shown in every engagement state.
+  EventNameSP.steerRackLockout: {
+    ET.PERMANENT: Alert(
+      "Rack Lockout",
+      "Assist resetting. Steer manually.",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.steerRequired, AudibleAlert.prompt, 3.),
+  },
+
   # LatNudgeMode changed by the 4x LKAS gesture (lat_nudge_gesture.py). PERMANENT so it shows whatever the
   # engagement state. LOWER on purpose: it must never cover a driver-monitoring or steering alert. The MADS
   # alert the same press raises is silent-text for 0.2 s (or 1 s of "Lane Centering is OFF"); the mode shows after.

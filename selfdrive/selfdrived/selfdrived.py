@@ -32,6 +32,7 @@ from openpilot.sunnypilot.selfdrive.car.cruise_helpers import CruiseHelper
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.selfdrive.selfdrived.lat_nudge_gesture import LatNudgeGesture
+from openpilot.sunnypilot.selfdrive.selfdrived.rack_lockout_alert import RackLockoutAlert
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -175,6 +176,7 @@ class SelfdriveD(CruiseHelper):
 
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
     self.lat_nudge_gesture = LatNudgeGesture(self.params)
+    self.rack_lockout_alert = RackLockoutAlert()
 
     CruiseHelper.__init__(self, self.CP)
 
@@ -459,6 +461,9 @@ class SelfdriveD(CruiseHelper):
 
     # four quick LKAS presses step LatNudgeMode and show it on screen (logs/alert only, no control state)
     self.lat_nudge_gesture.update(CS, self.events_sp, time.monotonic())
+
+    # the rack has locked LKAS out: lateral is already off via steerFaultTemporary, this is the on-screen warning
+    self.rack_lockout_alert.update(self.events_sp, self.mads.enabled or self.enabled)
 
     # decrement personality on distance button press
     if self.CP.openpilotLongitudinalControl:

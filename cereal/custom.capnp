@@ -363,6 +363,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     latNudgeMode1 @25;
     latNudgeMode2 @26;
     latNudgeMode3 @27;
+    steerRackLockout @28;
   }
 }
 
@@ -486,6 +487,9 @@ struct CarStateSP @0xb86e6369214c01c8 {
   transTargetGear @1 :UInt8;
   transActualGear @2 :UInt8;
   transShiftActive @3 :Bool;
+  # Honda Odyssey: EPS in LOW_SPEED_LOCKOUT above low speed. No LKAS torque until the request has been off for 1 s;
+  # carState.steerFaultTemporary is set with it so the request drops.
+  steerRackLockout @4 :Bool;
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {
