@@ -33,6 +33,7 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.lat_nudge_gesture import LatNudgeGesture
 from openpilot.sunnypilot.selfdrive.selfdrived.rack_lockout_alert import RackLockoutAlert
 
 REPLAY = "REPLAY" in os.environ
@@ -186,6 +187,7 @@ class SelfdriveD:
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
     self.button_state_tracker = ButtonStateTracker()
+    self.lat_nudge_gesture = LatNudgeGesture(self.params)
     self.rack_lockout_alert = RackLockoutAlert()
 
   def update_events(self, CS):
@@ -533,6 +535,9 @@ class SelfdriveD:
 
     # the rack has locked LKAS out: lateral is already off via steerFaultTemporary, this is the on-screen warning.
     # Only while steering assist is switched on (MADS, or the engagement itself when MADS is not in use).
+    # four quick LKAS presses step LatNudgeMode and show it on screen (logs/alert only, no control state)
+    self.lat_nudge_gesture.update(CS, self.events_sp, time.monotonic())
+
     self.rack_lockout_alert.update(self.events_sp, self.mads.enabled if self.mads.enabled_toggle else self.enabled)
 
     # Decrement personality on distance button press

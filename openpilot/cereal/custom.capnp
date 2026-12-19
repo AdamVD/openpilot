@@ -361,6 +361,10 @@ struct OnroadEventSP @0xda96579883444c35 {
     laneChangeRoadEdge @24;
     bigModelReady @25;
     steerRackLockout @26;  # Honda Odyssey rack lockout; Odyssey fork logs (e70e02f9c2) used @28
+    latNudgeMode0 @27;     # LatNudgeMode gesture; Odyssey fork logs (e70e02f9c2) used @24-@27 for these four
+    latNudgeMode1 @28;
+    latNudgeMode2 @29;
+    latNudgeMode3 @30;
   }
 }
 
@@ -390,6 +394,30 @@ struct CarControlSP @0xa5cd762cd951a455 {
   leadOne @2 :LeadData;
   leadTwo @3 :LeadData;
   intelligentCruiseButtonManagement @4 :IntelligentCruiseButtonManagement;
+  latNudge @5 :LatNudge;
+
+  # Steering nudge / exit-release mode (param LatNudgeMode). Logged every control cycle so a drive can be
+  # scored offline: lateral/nudge_scorecard.py. Same ordinals as the Odyssey fork (e70e02f9c2).
+  struct LatNudge {
+    mode @0 :UInt8;                 # LatNudgeMode in effect this cycle (0 when the curve-exit pause is disabled)
+    label @1 :Bool;                 # plan still wants the turn (a push toward centre is a nudge, not an exit)
+    armTimer @2 :Float32;           # curve-exit pause leaky entry timer [s]
+    releaseTimer @3 :Float32;       # plan-led early-release sustain timer [s]
+    pausedBy @4 :PausedBy;          # which pause is holding lateral off this cycle
+    yieldFrac @5 :Float32;          # fraction of full-scale torque removed from the into-turn command (mode 3)
+    yieldViolations @6 :UInt32;     # cycles where the yield would have raised |torque| or flipped its sign; must stay 0
+    planAngleDeg @7 :Float32;       # this cycle's pidState.steeringAngleDesiredDeg - angleOffsetDeg; the NEXT cycle's pause logic uses it
+    planValid @8 :Bool;             # lateral was active on a PID tune this cycle, so planAngleDeg is a real plan
+    torqueBeforeYield @9 :Float32;  # lateral controller output before the yield
+
+    enum PausedBy {
+      none @0;
+      blinker @1;
+      curveExit @2;      # driver pushed toward centre on an unwinding wheel (the 6/12 pause)
+      earlyRelease @3;   # plan itself left the turn, hands on (mode >= 2)
+      sharpTurn @4;
+    }
+  }
 
   struct Param {
     key @0 :Text;

@@ -73,6 +73,16 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
 
 
+
+def lat_nudge_mode_alert(mode: int, what: str) -> Alert:
+  # comma four: a first line of <= 12 characters is drawn large with the second line under it
+  return Alert(
+    f"Steer mode {mode}",
+    what,
+    AlertStatus.normal, AlertSize.mid,
+    Priority.LOWER, VisualAlert.none, AudibleAlert.none, 3.)
+
+
 class EventsSP(EventsBase):
   def __init__(self):
     super().__init__()
@@ -265,5 +275,21 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "Assist resetting. Steer manually.",
       AlertStatus.userPrompt, AlertSize.mid,
       Priority.MID, VisualAlert.steerRequired, AudibleAlert.prompt, 1.),
+  },
+
+  # LatNudgeMode changed by the 4x LKAS gesture (lat_nudge_gesture.py). PERMANENT so it shows whatever the
+  # engagement state. LOWER on purpose: it must never cover a driver-monitoring or steering alert. The MADS
+  # alert the same press raises is silent-text for 0.2 s (or 1 s of "Lane Centering is OFF"); the mode shows after.
+  EventNameSP.latNudgeMode0: {
+    ET.PERMANENT: lat_nudge_mode_alert(0, "stock"),
+  },
+  EventNameSP.latNudgeMode1: {
+    ET.PERMANENT: lat_nudge_mode_alert(1, "nudge hold"),
+  },
+  EventNameSP.latNudgeMode2: {
+    ET.PERMANENT: lat_nudge_mode_alert(2, "nudge hold + early release"),
+  },
+  EventNameSP.latNudgeMode3: {
+    ET.PERMANENT: lat_nudge_mode_alert(3, "nudge yield + early release"),
   },
 }

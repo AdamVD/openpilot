@@ -149,8 +149,11 @@ class Controls(ControlsExt):
 
     actuators.curvature = self.desired_curvature
     steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
-                                                     self.steer_limited_by_safety, self.desired_curvature,
+                                                     self.steer_limited_by_safety or self.lat_integrator_hold(), self.desired_curvature,
                                                      self.calibrated_pose, curvature_limited, lat_delay)
+    # LatNudgeMode: remember the plan for next cycle's pause logic; mode 3 yields to an outward nudge
+    self.set_lat_plan(lac_log, lp.angleOffsetDeg, CC.latActive)
+    steer = self.apply_lat_nudge_yield(self.sm, CC.latActive, steer)
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:
       actuators.curvature = float(lateral_output)

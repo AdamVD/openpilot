@@ -14,6 +14,7 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.curve_exit_pause_lateral import CurveExitPauseLateral, ENTRY_TIME
+from openpilot.sunnypilot.selfdrive.controls.lib.lat_nudge_yield import LatNudgeYield
 from openpilot.sunnypilot.selfdrive.controls.lib.sharp_turn_pause_lateral import SharpTurnPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.sharp_turn_pause_lateral import ENTRY_TIME as SHARP_ENTRY_TIME
 
@@ -37,6 +38,13 @@ def make_ext(curve_exit=True, sharp_turn=True):
   ext.sharp_turn_pause_lateral = SharpTurnPauseLateral()
   ext.sharp_turn_pause_lateral.enabled = sharp_turn
   ext.lat_active = False
+  # state ControlsExt.__init__ sets for LatNudgeMode (no VM here, so the model-angle input reads as unavailable)
+  ext.lat_nudge_yield = LatNudgeYield()
+  ext.lat_plan_angle_deg = 0.0
+  ext.lat_plan_valid = False
+  ext.lat_paused_by = 'none'
+  ext.lat_mode_used = 0
+  ext.lat_torque_before_yield = 0.0
   return ext
 
 
