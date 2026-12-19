@@ -4,6 +4,7 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+from opendbc.car.honda.values import HondaFlags
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.base import BrandSettings
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
@@ -31,6 +32,8 @@ class HondaSettings(BrandSettings):
       callback=self._on_enable_enforce_stock_longitudinal,
       enabled=lambda: not ui_state.engaged,
     )
+    # opendbc applies the param on Nidec Hondas only; hide it until the car is known to be one
+    self.enforce_stock_longitudinal.set_visible(lambda: ui_state.CP is not None and bool(ui_state.CP.flags & HondaFlags.NIDEC))
 
     self.items = [
       self.enforce_stock_longitudinal,

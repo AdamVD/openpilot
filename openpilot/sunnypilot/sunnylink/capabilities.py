@@ -8,6 +8,7 @@ import json
 
 from openpilot.cereal import custom, messaging
 from opendbc.car.structs import car
+from opendbc.car.honda.values import CAR as HONDA_CAR, HondaFlags
 from opendbc.car.hyundai.values import CAR as HYUNDAI_CAR, UNSUPPORTED_LONGITUDINAL_CAR
 from opendbc.car.subaru.values import CAR as SUBARU_CAR, SubaruFlags
 from opendbc.car.toyota.values import CAR as TOYOTA_CAR, ToyotaFlags
@@ -47,6 +48,7 @@ CAPABILITY_FIELDS = (
   "toyota_enhanced_bsm_available",
   "toyota_tss2",
   "custom_model_active",
+  "honda_nidec",
 )
 
 CAPABILITY_LABELS: dict[str, str] = {
@@ -72,6 +74,7 @@ CAPABILITY_LABELS: dict[str, str] = {
   "toyota_enhanced_bsm_available": "Toyota Enhanced BSM available",
   "toyota_tss2": "Toyota TSS2 platform",
   "custom_model_active": "Non-Default model selected",
+  "honda_nidec": "Honda Nidec platform",
 }
 
 # Fields read from the car (CarParams*, CarPlatformBundle). Until a car is seen these stay at
@@ -92,6 +95,7 @@ CAR_CAPABILITY_FIELDS = (
   "hyundai_alpha_long_available",
   "toyota_tss2",
   "toyota_enhanced_bsm_available",
+  "honda_nidec",
 )
 
 # Explicit defaults for non-boolean capability fields
@@ -116,7 +120,16 @@ def _resolve_brand_capabilities(caps: dict, bundle_platform: str, CP) -> None:
   """
   brand = caps["brand"]
 
-  if brand == "hyundai":
+  if brand == "honda":
+    if bundle_platform:
+      try:
+        caps["honda_nidec"] = bool(HONDA_CAR[bundle_platform].config.flags & HondaFlags.NIDEC)
+      except KeyError:
+        cloudlog.exception(f"capabilities: unknown honda platform {bundle_platform!r}")
+    elif CP is not None:
+      caps["honda_nidec"] = bool(CP.flags & HondaFlags.NIDEC)
+
+  elif brand == "hyundai":
     if bundle_platform:
       try:
         unsupported = set().union(*UNSUPPORTED_LONGITUDINAL_CAR.values())
@@ -225,8 +238,9 @@ def generate_capabilities(params: Params | None = None) -> dict:
 
   _resolve_brand_capabilities(caps, bundle_platform, CP)
 
-  # HondaEnforceStockLongitudinal defaults ON, so it only counts once the car is known to be a Honda
-  if caps["brand"] == "honda" and params.get_bool("HondaEnforceStockLongitudinal"):
+  # HondaEnforceStockLongitudinal defaults ON, and opendbc applies it on Nidec Hondas only (Bosch keeps its own
+  # longitudinal whatever the value), so it only counts once the car is known to be a Nidec Honda
+  if caps["honda_nidec"] and params.get_bool("HondaEnforceStockLongitudinal"):
     caps["stock_longitudinal"] = True
 
   return caps
