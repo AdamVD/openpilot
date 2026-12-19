@@ -63,6 +63,17 @@ class WaitTimeHelper:
   def sleep(self, t: float) -> None:
     self.ready_event.wait(timeout=t)
 
+def reboot_for_branch_switch(params: Params, update_ready: bool) -> bool:
+  """Install a SunnyLink-initiated branch switch by rebooting once the update is finalized. Offroad-gated here as well
+  as where sunnylinkd arms it, so this never reboots mid-drive; onroad the flag stays armed for the next check."""
+  if params.get_bool("SunnylinkAutoRebootOnUpdate") and update_ready and params.get_bool("IsOffroad"):
+    cloudlog.warning("sunnylink branch switch finalized; rebooting to install")
+    params.remove("SunnylinkAutoRebootOnUpdate")
+    params.put_bool("DoReboot", True, block=True)  # the fork's Params.put_bool was synchronous; here that needs block=True
+    return True
+  return False
+
+
 def next_check_delay(update_failed_count: int) -> float:
   """Seconds until the next update check. 10 min after a success (upstream: 1.5 h) so a pushed update lands well
   within a typical parked-on-WiFi window: a check is two `git ls-remote` calls and the wait is a blocked thread, so the
@@ -236,7 +247,7 @@ class Updater:
   @property
   def target_branch(self) -> str:
     b: str | None = self.params.get("UpdaterTargetBranch")
-    if b is None:
+    if not b:  # None or empty: an empty target would produce `git fetch origin ''`
       b = self.get_branch(BASEDIR)
     b = SP_BRANCH_MIGRATIONS.get((HARDWARE.get_device_type(), b), b)
     return b
@@ -496,6 +507,7 @@ def main() -> None:
         params.put("UpdaterState", "idle", block=True)
         update_successful = (update_failed_count == 0)
         updater.set_params(update_successful, update_failed_count, exception)
+        reboot_for_branch_switch(params, updater.update_ready)
       except Exception:
         cloudlog.exception("uncaught updated exception while setting params, shouldn't happen")
 

@@ -21,6 +21,11 @@ PORT_PARAMS = {
   "LatNudgeYieldCounts": ("INT", 1500),
 }
 
+# registered by the port but internal, so deliberately not a SunnyLink setting
+INTERNAL_PARAMS = {
+  "SunnylinkAutoRebootOnUpdate": ("BOOL", None),   # armed by sunnylinkd on a SunnyLink branch change, consumed by updated
+}
+
 
 def _setting_keys(node, out):
   if isinstance(node, dict):
@@ -38,7 +43,7 @@ class TestOdysseyPortParams(OpenpilotTestCase):
   def test_registered_with_type_and_default(self):
     params = Params()
     keys = set(params.all_keys())
-    for name, (type_name, default) in PORT_PARAMS.items():
+    for name, (type_name, default) in (PORT_PARAMS | INTERNAL_PARAMS).items():
       assert name.encode() in keys, name
       assert params.get_type(name).name == type_name, (name, params.get_type(name))
       assert params.get_default_value(name) == default, (name, params.get_default_value(name))
@@ -48,3 +53,4 @@ class TestOdysseyPortParams(OpenpilotTestCase):
       keys = _setting_keys(json.load(f), set())
     missing = sorted(set(PORT_PARAMS) - keys)
     assert missing == [], f"no SunnyLink setting for {missing}"
+    assert not set(INTERNAL_PARAMS) & keys
