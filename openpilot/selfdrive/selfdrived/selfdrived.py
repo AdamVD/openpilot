@@ -12,6 +12,7 @@ from msgq.visionipc import VisionIpcClient
 
 
 from openpilot.common.params import Params
+from openpilot.common.constants import CV
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper, DT_CTRL
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
@@ -117,6 +118,7 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    self.steer_saturated_min_speed = self.read_steer_saturated_min_speed()
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
     self.chestnut_active = self.params.get("ChestnutActive")
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
@@ -499,7 +501,10 @@ class SelfdriveD:
       undershooting = abs(desired_lateral_accel) / abs(1e-3 + actual_lateral_accel) > 1.2
       turning = abs(desired_lateral_accel) > 1.0
       # TODO: lac.saturated includes speed and other checks, should be pulled out
-      if undershooting and turning and lac.saturated:
+      # SteerSaturatedMinSpeed: suppress the low-speed "Take Control" nag (Odyssey can't make
+      # tight slow turns under lateral control; driver isn't hands-off there). Keeps the warning
+      # at highway speeds where hands-off is more likely.
+      if undershooting and turning and lac.saturated and CS.vEgo >= self.steer_saturated_min_speed:
         self.events.add(EventName.steerSaturated)
 
     # Check for FCW
@@ -673,6 +678,9 @@ class SelfdriveD:
 
     self.CS_prev = CS
 
+  def read_steer_saturated_min_speed(self) -> float:
+    return float(self.params.get("SteerSaturatedMinSpeed", return_default=True)) * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS)
+
   # file reads can block for 100+ ms when the disk is busy, so keep them off the 100 Hz loop
   def params_thread(self, evt):
     while not evt.is_set():
@@ -681,6 +689,7 @@ class SelfdriveD:
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+      self.steer_saturated_min_speed = self.read_steer_saturated_min_speed()
       personality = self.params.get("LongitudinalPersonality", return_default=True)
       if personality != self._personality_param:
         self.personality = self._personality_param = personality
