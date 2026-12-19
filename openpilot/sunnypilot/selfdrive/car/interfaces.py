@@ -8,7 +8,7 @@ from typing import Any
 
 from opendbc.car import structs
 from opendbc.car.interfaces import CarInterfaceBase
-from openpilot.common.params import Params
+from openpilot.common.params import Params, _copy_string, params_get
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.helpers import get_nn_model_path
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import set_speed_limit_assist_availability
@@ -102,12 +102,15 @@ def setup_interfaces(CI: CarInterfaceBase, params: Params | None = None) -> None
   # STATSLOGSP.raw('sunnypilot_params.car_params_sp', CP_SP.to_dict()) # https://github.com/sunnypilot/opendbc/pull/361
 
 
+HONDA_ENFORCE_STOCK_LONGITUDINAL = "HondaEnforceStockLongitudinal"
+
+
 def initialize_params(params) -> list[dict[str, Any]]:
   keys: list = []
 
   # honda
   keys.extend([
-    "HondaEnforceStockLongitudinal",
+    HONDA_ENFORCE_STOCK_LONGITUDINAL,
   ])
 
   # hyundai
@@ -135,4 +138,25 @@ def initialize_params(params) -> list[dict[str, Any]]:
     "ToyotaTSS2Smooth",
   ])
 
-  return [{k: params.get(k, return_default=True)} for k in keys]
+  def value(k):
+    if k == HONDA_ENFORCE_STOCK_LONGITUDINAL:
+      return _honda_enforce_stock_longitudinal(params)
+    return params.get(k, return_default=True)
+
+  return [{k: value(k)} for k in keys]
+
+
+def _honda_enforce_stock_longitudinal(params) -> bool | None:
+  """HondaEnforceStockLongitudinal, failing safe to the factory ACC.
+
+  Only the exact stored bytes b"1" (factory ACC) and b"0" (openpilot longitudinal) are honored. Anything else, i.e. a
+  missing or empty file or damaged content, is passed as None ("unknown"), which opendbc's
+  _honda_stock_longitudinal_param reads as the factory ACC. Params.get() is not used here: its BOOL cast is
+  `v == b"1"`, which turns any damaged content into False, i.e. openpilot longitudinal.
+  """
+  raw = _copy_string(params_get(params.p, params.check_key(HONDA_ENFORCE_STOCK_LONGITUDINAL), False))
+  if raw == b"1":
+    return True
+  if raw == b"0":
+    return False
+  return None

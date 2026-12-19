@@ -46,11 +46,13 @@ class TestHondaEnforceStockLongitudinalParam(OpenpilotTestCase):
     assert KEY.encode() in self.params.all_keys(ParamKeyFlag.PERSISTENT)
     assert KEY.encode() in self.params.all_keys(ParamKeyFlag.BACKUP)
 
-  def test_initialize_params_passes_default_on_to_car_interface(self):
+  def test_initialize_params_passes_unset_as_unknown(self):
+    # never set: no "0"/"1" on disk, so the key is passed as None, which opendbc reads as the factory ACC
+    # (TestHondaEnforceStockLongitudinalCarInterface.test_never_set_is_factory_acc)
     self.params.remove(KEY)
     d = _params_dict(initialize_params(self.params))
     assert KEY in d
-    assert int(d[KEY]) == 1
+    assert d[KEY] is None
 
   def test_initialize_params_passes_off(self):
     self.params.put_bool(KEY, False, block=True)
@@ -123,7 +125,11 @@ class TestHondaEnforceStockLongitudinalSunnylink(OpenpilotTestCase):
 
 
 class TestHondaEnforceStockLongitudinalParamsFile(OpenpilotTestCase):
-  """What the base params layer hands to the car interface for each state of the file on disk."""
+  """What initialize_params hands to the car interface for each state of the file on disk.
+
+  Fail safe: only the exact bytes b"0" and b"1" are honored. Anything else (garbage, a trailing newline, an empty or
+  missing file) is passed as None, which opendbc's _honda_stock_longitudinal_param reads as the factory ACC.
+  """
   def _write_raw(self, raw: bytes):
     p = Params()
     p.put_bool(KEY, True, block=True)
@@ -133,18 +139,50 @@ class TestHondaEnforceStockLongitudinalParamsFile(OpenpilotTestCase):
   def _passed(self):
     return _params_dict(initialize_params(Params()))[KEY]
 
-  def test_empty_file_passes_default_on(self):
-    # params.py get(): b"" is treated as unset and return_default gives the registered default
-    self._write_raw(b"")
+  def test_exact_0_passes_off(self):
+    self._write_raw(b"0")
+    assert self._passed() is False
+
+  def test_exact_1_passes_on(self):
+    self._write_raw(b"1")
     assert self._passed() is True
 
-  def test_corrupted_file_passes_off_KNOWN_HAZARD(self):
-    # params.py CPP_2_PYTHON BOOL is `v == b"1"`: it never raises, so a present, unreadable value is False, which is
-    # openpilot longitudinal, and manager.py's default write (only when get() is None) does not repair it.
-    # Pinned so that a fail-safe fix (see openpilot-PORT.md) has to flip this test on purpose.
-    for raw in (b"x", b"1\n", b"true", b"\x00"):
+  def test_empty_file_passes_unknown(self):
+    self._write_raw(b"")
+    assert self._passed() is None
+
+  def test_missing_file_passes_unknown(self):
+    Params().remove(KEY)
+    assert self._passed() is None
+
+  def test_unreadable_bytes_pass_unknown(self):
+    # before the fix the BOOL cast (`v == b"1"`) turned every one of these into False = openpilot longitudinal
+    for raw in (b"x", b"1\n", b"0\n", b" 1", b"true", b"false", b"\x00", b"10", b"01", b"\xff\xfe"):
       self._write_raw(raw)
-      assert self._passed() is False, raw
+      assert self._passed() is None, raw
+
+  def test_sunnylink_write_is_honored(self):
+    # sunnylinkd saveParams -> save_param_from_base64_encoded_string -> BOOL -> Params.put(bool) writes exactly b"0"/b"1"
+    import base64
+    from openpilot.sunnypilot.sunnylink.utils import save_param_from_base64_encoded_string
+    for sent, raw, passed in ((b"0", b"0", False), (b"false", b"0", False), (b"1", b"1", True), (b"true", b"1", True)):
+      save_param_from_base64_encoded_string(KEY, base64.b64encode(sent).decode())
+      assert open(Params().get_param_path(KEY), "rb").read() == raw, sent
+      assert self._passed() is passed, sent
+
+  def test_other_params_unchanged(self):
+    # every other key is still passed exactly as params.get(k, return_default=True) gives it
+    p = Params()
+    p.put_bool("ToyotaEnforceStockLongitudinal", True, block=True)
+    p.put_bool("SubaruStopAndGo", False, block=True)
+    p.remove("ToyotaStopAndGoHack")
+    d = _params_dict(initialize_params(p))
+    others = [k for k in d if k != KEY]
+    assert len(others) == 9, others
+    for k in others:
+      assert d[k] == p.get(k, return_default=True), k
+    assert d["ToyotaEnforceStockLongitudinal"] is True
+    assert d["SubaruStopAndGo"] is False
 
 
 @unittest.skipUnless(OPENDBC_HAS_HONDA_STOCK_LONG, "PENDING-OPENDBC: pinned opendbc has no HondaFlagsSP.STOCK_LONGITUDINAL / _initialize_honda")
@@ -185,6 +223,31 @@ class TestHondaEnforceStockLongitudinalCarInterface(OpenpilotTestCase):
     Params().put(KEY, True, block=True)
     assert open(Params().get_param_path(KEY), "rb").read() == b"1"
     CP, CP_SP = self._from_params()
+    assert CP.openpilotLongitudinalControl is False
+    assert CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL
+
+  def _from_raw(self, raw: bytes):
+    p = Params()
+    p.put_bool(KEY, True, block=True)
+    with open(p.get_param_path(KEY), "wb") as f:
+      f.write(raw)
+    return self._from_params()
+
+  def test_corrupted_file_is_factory_acc(self):
+    for raw in (b"x", b"\x00", b"true", b"false", b"2", b"\xff"):
+      CP, CP_SP = self._from_raw(raw)
+      assert CP.openpilotLongitudinalControl is False, raw
+      assert CP.pcmCruise is True, raw
+      assert CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL, raw
+
+  def test_trailing_newline_is_factory_acc(self):
+    for raw in (b"0\n", b"1\n"):
+      CP, CP_SP = self._from_raw(raw)
+      assert CP.openpilotLongitudinalControl is False, raw
+      assert CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL, raw
+
+  def test_empty_file_is_factory_acc(self):
+    CP, CP_SP = self._from_raw(b"")
     assert CP.openpilotLongitudinalControl is False
     assert CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL
 
