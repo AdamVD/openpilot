@@ -92,6 +92,51 @@ sections:
       - type: param
         key: BlinkerPauseLateralControl
         equals: true
+- id: steer_pauses
+  title: Steering Pauses and Nudges
+  description: When lateral control steps back for the driver in curves and tight manoeuvres
+  items:
+  - key: CurveExitPauseLateralControl
+    widget: toggle
+    title: Pause Lateral Control on Curve Exit
+    description: Pause lateral control while the driver straightens the wheel out of a sharp curve, so the steering does
+      not fight an unwinding wheel. Lateral resumes when the driver steers back into the turn or lets go.
+    sub_items:
+    - key: LatNudgeMode
+      widget: multiple_button
+      title: Steer Mode (also four quick LKAS presses)
+      description: 0 stock curve-exit pause. 1 an outward nudge while the plan still wants the turn does not pause.
+        2 adds an early release when the plan itself leaves the turn. 3 adds yielding torque to a nudge instead of holding.
+      options:
+      - value: 0
+        label: '0'
+      - value: 1
+        label: '1'
+      - value: 2
+        label: '2'
+      - value: 3
+        label: '3'
+      enablement:
+      - type: param
+        key: CurveExitPauseLateralControl
+        equals: true
+    - key: LatNudgeYieldCounts
+      widget: option
+      title: Nudge Yield Range (mode 3)
+      description: Driver torque, in steering-sensor counts above the onset, that removes the whole into-turn command.
+        Smaller makes a lighter nudge enough.
+      min: 500
+      max: 4000
+      step: 100
+      enablement:
+      - type: param
+        key: CurveExitPauseLateralControl
+        equals: true
+  - key: SharpTurnPauseLateralControl
+    widget: toggle
+    title: Pause Lateral Control in Sharp Low-Speed Turns
+    description: Pause lateral control during sharp hand-steered manoeuvres at low speed (parking lots), beyond what the
+      lane-keeping torque can hold.
 - id: steer_alerts
   title: Steering Alerts
   description: When the "Take Control" steering-saturation warning appears

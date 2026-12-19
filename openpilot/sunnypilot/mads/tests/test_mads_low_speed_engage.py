@@ -73,7 +73,7 @@ class TestMadsLowSpeedEngage(OpenpilotTestCase):
 
   def test_lkas_engages_above_engage_speed(self, mocker):
     # control arm: same path without the event
-    mads, sd = _mads(mocker)
+    mads, _sd = _mads(mocker)
     mads.update(_cs(lkas=True, v_ego=20.0))
     assert mads.enabled
 
