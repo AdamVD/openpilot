@@ -81,3 +81,7 @@ class TestSteerSaturatedMinSpeed(OpenpilotTestCase):
     sd = _selfdrived(min_speed=50, metric=True)       # 50 km/h
     assert _saturated_at(sd, 45 * CV.KPH_TO_MS) is False
     assert _saturated_at(sd, 55 * CV.KPH_TO_MS) is True
+
+  def test_zero_is_the_base_behaviour(self):
+    sd = _selfdrived(min_speed=0)                     # off: vEgo >= 0 always holds, so the base condition alone decides
+    assert _saturated_at(sd, 12.0) is True             # 27 mph: suppressed at the default 50, raised with 0 as on base
