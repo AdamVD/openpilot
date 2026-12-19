@@ -32,6 +32,7 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.rack_lockout_alert import RackLockoutAlert
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -183,6 +184,7 @@ class SelfdriveD:
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
     self.button_state_tracker = ButtonStateTracker()
+    self.rack_lockout_alert = RackLockoutAlert()
 
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
@@ -523,6 +525,10 @@ class SelfdriveD:
     # mute canBusMissing event if in Park, as it sometimes may trigger a false alarm with MADS in Paused state
     if CS.gearShifter == car.CarState.GearShifter.park and self.mads.enabled:
       self.events.remove(EventName.canBusMissing)
+
+    # the rack has locked LKAS out: lateral is already off via steerFaultTemporary, this is the on-screen warning.
+    # Only while steering assist is switched on (MADS, or the engagement itself when MADS is not in use).
+    self.rack_lockout_alert.update(self.events_sp, self.mads.enabled if self.mads.enabled_toggle else self.enabled)
 
     # Decrement personality on distance button press
     if self.CP.openpilotLongitudinalControl:

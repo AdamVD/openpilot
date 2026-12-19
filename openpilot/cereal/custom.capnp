@@ -360,6 +360,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     e2eChime @23;
     laneChangeRoadEdge @24;
     bigModelReady @25;
+    steerRackLockout @26;  # Honda Odyssey rack lockout; Odyssey fork logs (e70e02f9c2) used @28
   }
 }
 
@@ -453,6 +454,13 @@ struct BackupManagerSP @0xf98d843bfd7004a3 {
 
 struct CarStateSP @0xb86e6369214c01c8 {
   speedLimit @0 :Float32;
+  # Honda Odyssey fork (e70e02f9c2) 10AT shift telemetry. Declared so the ordinals match the fork's logs; not populated.
+  transTargetGear @1 :UInt8;
+  transActualGear @2 :UInt8;
+  transShiftActive @3 :Bool;
+  # Honda Odyssey: EPS in LOW_SPEED_LOCKOUT above low speed. No LKAS torque until the request has been off for 1 s;
+  # carState.steerFaultTemporary is set with it so the request drops.
+  steerRackLockout @4 :Bool;
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {
