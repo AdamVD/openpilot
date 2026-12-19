@@ -188,6 +188,11 @@ procs += [
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):
   procs += [PythonProcess("sunnylink_uploader", "openpilot.sunnypilot.sunnylink.uploader", use_sunnylink_uploader_shim)]
 
+# Odyssey: the owner's own rlogs to the owner's own S3 bucket; exits at once unless /data/s3_uploader.json exists.
+# Path anchored to this file (not the cwd) so the guard does not depend on where the manager is started from.
+if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "sunnypilot", "s3_uploader", "uploader.py")):
+  procs += [PythonProcess("s3_uploader", "openpilot.sunnypilot.s3_uploader.uploader", only_offroad)]
+
 if os.path.exists("../../third_party/copyparty/copyparty-sfx.py"):
   sunnypilot_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
   copyparty_args = [f"-v{Paths.crash_log_root()}:/swaglogs:r"]
