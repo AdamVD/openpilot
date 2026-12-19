@@ -69,3 +69,54 @@ class TestRackLockoutAlert:
     time.sleep(MAX_AGE + 0.1)                                         # publisher goes quiet with the flag still set
     events.clear()
     assert alert.update(events, True) is False and events.names == []
+
+
+class TestRackLockoutAlertInSelfdrived:
+  """The line in selfdrived.py, on a real SelfdriveD: the module tests above pass with that line deleted."""
+
+  def _selfdrived(self):
+    import copy
+    from opendbc.car import gen_empty_fingerprint
+    from opendbc.car.car_helpers import interfaces
+    from openpilot.common.params import Params
+    from openpilot.selfdrive.car.helpers import convert_to_capnp
+    from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
+
+    CarInterface = interfaces['HONDA_ODYSSEY']
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x1a3] = 8
+    CP = CarInterface.get_params('HONDA_ODYSSEY', fingerprint, [], False, False, docs=False)
+    CP_SP = CarInterface.get_params_sp(CP, 'HONDA_ODYSSEY', fingerprint, [], False, False, docs=False)
+    params = Params()
+    params.put("CarParams", CP.to_bytes())
+    params.put("CarParamsSP", convert_to_capnp(copy.deepcopy(CP_SP)).to_bytes())
+    sd = SelfdriveD()
+    sd.initialized = True           # update_events adds nothing past "initializing" until then
+    return sd
+
+  def _run(self, sd, pm, flag, mads_enabled):
+    import time
+    import cereal.messaging as messaging
+    seen = False
+    for _ in range(30):
+      msg = messaging.new_message('carStateSP')
+      msg.carStateSP.steerRackLockout = flag
+      pm.send('carStateSP', msg)
+      time.sleep(0.01)
+      sd.mads.enabled_toggle = True
+      sd.mads.enabled = mads_enabled
+      sd.sm.update(0)
+      sd.update_events(car.CarState.new_message(vEgo=20., canValid=True).as_reader())
+      seen = EventNameSP.steerRackLockout in sd.events_sp.names
+    return seen
+
+  def test_event_follows_the_flag_while_steering_assist_is_on(self):
+    import cereal.messaging as messaging
+    sd = self._selfdrived()
+    pm = messaging.PubMaster(['carStateSP'])
+    assert self._run(sd, pm, False, True) is False
+    assert self._run(sd, pm, True, True) is True
+    alerts = sd.events_sp.create_alerts(sd.state_machine.current_alert_types, [])
+    assert [a.alert_text_1 for a in alerts if a.alert_text_1 == "Rack Lockout"] == ["Rack Lockout"]
+    assert self._run(sd, pm, True, False) is False      # steering assist switched off
+    assert self._run(sd, pm, False, True) is False

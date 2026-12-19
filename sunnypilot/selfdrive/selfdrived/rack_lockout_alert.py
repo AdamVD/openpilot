@@ -11,10 +11,10 @@ import cereal.messaging as messaging
 from cereal import custom
 
 # 2018 Odyssey: after a hard driver pull the EPS can lock LKAS out (STEER_STATUS 3 at speed) and give no assist
-# until the LKAS request has been off for 1 s. The car interface reports it as carStateSP.steerRackLockout and sets
-# carState.steerFaultTemporary with it, so controlsd drops the request and lateral comes back by itself once the
-# rack clears. This only tells the driver: the ordinary steer-fault alert stays quiet while the wheel is being held,
-# which is exactly when a lockout happens.
+# until the LKAS request has been off for 1 s. The car interface sets carStateSP.steerRackLockout from the lockout
+# until 1 s after the rack has left it, and carState.steerFaultTemporary with it, so controlsd drops the request and
+# lateral comes back by itself. This only tells the driver: the ordinary steer-fault alert stays quiet while the
+# wheel is being held, which is exactly when a lockout happens.
 #
 # carStateSP is read on its own SubMaster so selfdrived's service checks are untouched.
 

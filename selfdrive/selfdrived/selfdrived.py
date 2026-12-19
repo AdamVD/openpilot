@@ -462,8 +462,9 @@ class SelfdriveD(CruiseHelper):
     # four quick LKAS presses step LatNudgeMode and show it on screen (logs/alert only, no control state)
     self.lat_nudge_gesture.update(CS, self.events_sp, time.monotonic())
 
-    # the rack has locked LKAS out: lateral is already off via steerFaultTemporary, this is the on-screen warning
-    self.rack_lockout_alert.update(self.events_sp, self.mads.enabled or self.enabled)
+    # the rack has locked LKAS out: lateral is already off via steerFaultTemporary, this is the on-screen warning.
+    # Only while steering assist is switched on (MADS, or the engagement itself when MADS is not in use).
+    self.rack_lockout_alert.update(self.events_sp, self.mads.enabled if self.mads.enabled_toggle else self.enabled)
 
     # decrement personality on distance button press
     if self.CP.openpilotLongitudinalControl:
