@@ -225,6 +225,10 @@ def generate_capabilities(params: Params | None = None) -> dict:
 
   _resolve_brand_capabilities(caps, bundle_platform, CP)
 
+  # HondaEnforceStockLongitudinal defaults ON, so it only counts once the car is known to be a Honda
+  if caps["brand"] == "honda" and params.get_bool("HondaEnforceStockLongitudinal"):
+    caps["stock_longitudinal"] = True
+
   return caps
 
 
