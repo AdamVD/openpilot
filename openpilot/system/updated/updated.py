@@ -63,6 +63,13 @@ class WaitTimeHelper:
   def sleep(self, t: float) -> None:
     self.ready_event.wait(timeout=t)
 
+def next_check_delay(update_failed_count: int) -> float:
+  """Seconds until the next update check. 10 min after a success (upstream: 1.5 h) so a pushed update lands well
+  within a typical parked-on-WiFi window: a check is two `git ls-remote` calls and the wait is a blocked thread, so the
+  interval is noise against the offroad power budget. 5 min after a failure, as upstream."""
+  return 5*60 if update_failed_count > 0 else 10*60
+
+
 def write_time_to_param(params, param) -> None:
   t = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
   params.put(param, t, block=True)
@@ -492,9 +499,8 @@ def main() -> None:
       except Exception:
         cloudlog.exception("uncaught updated exception while setting params, shouldn't happen")
 
-      # infrequent attempts if we successfully updated recently
       wait_helper.user_request = UserRequest.NONE
-      wait_helper.sleep(5*60 if update_failed_count > 0 else 1.5*60*60)
+      wait_helper.sleep(next_check_delay(update_failed_count))
 
 
 if __name__ == "__main__":
