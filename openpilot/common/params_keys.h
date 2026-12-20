@@ -231,7 +231,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"EnableSunnylinkUploader", {PERSISTENT | BACKUP, BOOL}},
     {"LastSunnylinkPingTime", {CLEAR_ON_MANAGER_START, INT}},
     {"ParamsVersion", {PERSISTENT, INT}},
-    {"SunnylinkAutoRebootOnUpdate", {CLEAR_ON_MANAGER_START, BOOL}},  // set by sunnylinkd on a SunnyLink branch change while offroad; updated reboots to install
     {"SunnylinkCache_Roles", {PERSISTENT, STRING}},
     {"SunnylinkCache_Users", {PERSISTENT, STRING}},
     {"SunnylinkDongleId", {PERSISTENT, STRING}},

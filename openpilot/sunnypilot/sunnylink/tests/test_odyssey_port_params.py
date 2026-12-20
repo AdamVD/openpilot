@@ -21,10 +21,8 @@ PORT_PARAMS = {
   "LatNudgeYieldCounts": ("INT", 1500),
 }
 
-# registered by the port but internal, so deliberately not a SunnyLink setting
-INTERNAL_PARAMS = {
-  "SunnylinkAutoRebootOnUpdate": ("BOOL", None),   # armed by sunnylinkd on a SunnyLink branch change, consumed by updated
-}
+# registered by the port but internal, so deliberately not a SunnyLink setting (none at present)
+INTERNAL_PARAMS: dict[str, tuple[str, object]] = {}
 
 
 def _setting_keys(node, out):

@@ -63,38 +63,6 @@ class WaitTimeHelper:
   def sleep(self, t: float) -> None:
     self.ready_event.wait(timeout=t)
 
-def reboot_for_branch_switch(params: Params, update_ready: bool) -> bool:
-  """Install a SunnyLink-initiated branch switch by rebooting once the update is finalized. Offroad-gated here as well
-  as where sunnylinkd arms it, so this never reboots mid-drive; onroad the flag stays armed for the next check."""
-  if params.get_bool("SunnylinkAutoRebootOnUpdate") and update_ready and params.get_bool("IsOffroad"):
-    cloudlog.warning("sunnylink branch switch finalized; rebooting to install")
-    params.remove("SunnylinkAutoRebootOnUpdate")
-    params.put_bool("DoReboot", True, block=True)  # the fork's Params.put_bool was synchronous; here that needs block=True
-    return True
-  return False
-
-
-FULL_FETCH_INTERVAL = 1.5*60*60  # upstream's check interval, kept as the cadence of a no-change full fetch
-
-
-def next_check_delay(update_failed_count: int) -> float:
-  """Seconds until the next update check. 10 min after a success (upstream: 1.5 h) so a pushed update lands well
-  within a typical parked-on-WiFi window. 5 min after a failure, as upstream. The check itself is two `git ls-remote`
-  calls; the full fetch_update that upstream ran on every check only runs when fetch_due() says so."""
-  return 5*60 if update_failed_count > 0 else 10*60
-
-
-def fetch_due(update_on_remote: bool, previous_cycle_failed: bool, last_fetch: datetime.datetime | None,
-              now: datetime.datetime) -> bool:
-  """Whether this check cycle runs the full fetch_update: git fetch, checkout/reset/clean -xdff, submodule update, LFS
-  pull (local objects are reused, not downloaded again), AGNOS check, and finalize_update, which deletes and re-copies
-  the whole overlay into the finalized directory. Upstream did that on every check (1.5 h). With the 10 min check it
-  runs when the remote branch/commit differs from the staged one, after a failed cycle, or at upstream's 1.5 h since
-  the last fetch, so a cycle with nothing new does not rewrite the tree every 10 min."""
-  return (update_on_remote or previous_cycle_failed or last_fetch is None or
-          (now - last_fetch).total_seconds() >= FULL_FETCH_INTERVAL)
-
-
 def write_time_to_param(params, param) -> None:
   t = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
   params.put(param, t, block=True)
@@ -252,7 +220,6 @@ class Updater:
   def __init__(self):
     self.params = Params()
     self.branches = defaultdict(str)
-    self.update_on_remote = True  # until a check says otherwise
     self._has_internet: bool = False
 
   @property
@@ -262,7 +229,7 @@ class Updater:
   @property
   def target_branch(self) -> str:
     b: str | None = self.params.get("UpdaterTargetBranch")
-    if not b:  # None or empty: an empty target would produce `git fetch origin ''`
+    if b is None:
       b = self.get_branch(BASEDIR)
     b = SP_BRANCH_MIGRATIONS.get((HARDWARE.get_device_type(), b), b)
     return b
@@ -381,8 +348,7 @@ class Updater:
     cur_commit = self.get_commit_hash(OVERLAY_MERGED)
     new_branch = self.target_branch
     new_commit = self.branches[new_branch]
-    self.update_on_remote = (cur_branch, cur_commit) != (new_branch, new_commit)
-    if self.update_on_remote:
+    if (cur_branch, cur_commit) != (new_branch, new_commit):
       cloudlog.info(f"update available, {cur_branch} ({str(cur_commit)[:7]}) -> {new_branch} ({str(new_commit)[:7]})")
     else:
       cloudlog.info(f"up to date on {cur_branch} ({str(cur_commit)[:7]})")
@@ -487,7 +453,6 @@ def main() -> None:
           wait_helper.sleep(60)
           continue
 
-        previous_cycle_failed = update_failed_count > 0
         update_failed_count += 1
 
         # check for update
@@ -502,9 +467,6 @@ def main() -> None:
           cloudlog.info("skipping fetch, connection metered")
         elif wait_helper.user_request == UserRequest.CHECK:
           cloudlog.info("skipping fetch, only checking")
-        elif not user_requested_fetch and not fetch_due(updater.update_on_remote, previous_cycle_failed, last_fetch,
-                                                        datetime.datetime.now(datetime.UTC).replace(tzinfo=None)):
-          cloudlog.info("skipping fetch, nothing new on the remote and last fetch is recent")
         else:
           updater.fetch_update()
           write_time_to_param(params, "UpdaterLastFetchTime")
@@ -527,12 +489,12 @@ def main() -> None:
         params.put("UpdaterState", "idle", block=True)
         update_successful = (update_failed_count == 0)
         updater.set_params(update_successful, update_failed_count, exception)
-        reboot_for_branch_switch(params, updater.update_ready)
       except Exception:
         cloudlog.exception("uncaught updated exception while setting params, shouldn't happen")
 
+      # infrequent attempts if we successfully updated recently
       wait_helper.user_request = UserRequest.NONE
-      wait_helper.sleep(next_check_delay(update_failed_count))
+      wait_helper.sleep(5*60 if update_failed_count > 0 else 1.5*60*60)
 
 
 if __name__ == "__main__":

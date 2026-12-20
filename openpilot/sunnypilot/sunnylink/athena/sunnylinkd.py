@@ -265,13 +265,13 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
   except Exception:
     pass
 
-  # A branch switch should download + auto-reboot immediately. Offroad only: the reboot
-  # is also re-gated in updated.py, but skipping the trigger onroad avoids a pointless fetch.
+  # A branch switch should download now rather than at the updater's next scheduled check. SIGHUP is the updater's
+  # own "fetch now" signal (the same one the on-device "Download" button uses); the update installs at the next
+  # reboot, as any other update. Offroad only.
   if branch_change and params.get_bool("IsOffroad"):
     new_branch = params.get("UpdaterTargetBranch")
     if new_branch and new_branch != old_branch:
       cloudlog.info(f"sunnylinkd.saveParams: branch change {old_branch!r} -> {new_branch!r}, triggering update fetch")
-      params.put_bool("SunnylinkAutoRebootOnUpdate", True, block=True)  # on disk before the updater is signalled
       os.system("pkill -SIGHUP -f system.updated.updated")
 
 

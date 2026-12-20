@@ -1,12 +1,10 @@
 """
 SunnyLink branch switching (Odyssey fork b6cc1c908d): a Target Branch picker on the SunnyLink Software page; a branch
-change while offroad arms SunnylinkAutoRebootOnUpdate and asks the updater to fetch; the updater reboots to install
-once the update is finalized, offroad only.
+change while offroad asks the updater to fetch now (SIGHUP). The updater is upstream's, unchanged: the update installs
+at the next reboot. The fork's auto-reboot-to-install is not ported.
 
-TestBranchPickerInjection is ported from the fork's test_settings_schema.py (5 tests). The fork's two
-selfdrive/test/test_updated.py integration tests (real git remotes, a running updated) cannot be ported: this tree has
-no test_updated.py harness. They become unit tests of the same decision (TestUpdaterReboot) plus the saveParams side
-(TestSaveParamsBranchChange), which the fork did not test.
+TestBranchPickerInjection is ported from the fork's test_settings_schema.py (5 tests). TestSaveParamsBranchChange
+covers the saveParams side, which the fork did not test.
 """
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
@@ -57,41 +55,6 @@ class TestBranchPickerInjection(OpenpilotTestCase):
     assert [o["value"] for o in item["options"]] == ["master", "sp1-odyssey", "other"]
 
 
-class TestUpdaterReboot(OpenpilotTestCase):
-  def _decide(self, armed: bool, update_ready: bool, offroad: bool):
-    from openpilot.system.updated.updated import reboot_for_branch_switch
-    params = Params()
-    params.put_bool("SunnylinkAutoRebootOnUpdate", armed, block=True)
-    params.put_bool("IsOffroad", offroad, block=True)
-    params.remove("DoReboot")
-    return reboot_for_branch_switch(params, update_ready), params
-
-  def test_offroad_finalized_reboots_and_consumes_flag(self):
-    rebooted, params = self._decide(True, True, True)
-    assert rebooted and params.get_bool("DoReboot")
-    assert params.get("SunnylinkAutoRebootOnUpdate") is None
-
-  def test_onroad_does_not_reboot_and_stays_armed(self):
-    rebooted, params = self._decide(True, True, False)
-    assert not rebooted and not params.get_bool("DoReboot")
-    assert params.get_bool("SunnylinkAutoRebootOnUpdate")
-
-  def test_not_armed_or_not_ready_does_nothing(self):
-    for armed, ready in ((False, True), (True, False)):
-      rebooted, params = self._decide(armed, ready, True)
-      assert not rebooted and not params.get_bool("DoReboot")
-
-  def test_empty_target_branch_falls_back_to_current(self):
-    from openpilot.system.updated.updated import Updater
-    u = Updater.__new__(Updater)
-    u.params = Params()
-    u.get_branch = lambda path: "sp1-odyssey"
-    u.params.put("UpdaterTargetBranch", "", block=True)
-    assert u.target_branch == "sp1-odyssey"
-    u.params.put("UpdaterTargetBranch", "other", block=True)
-    assert u.target_branch == "other"
-
-
 class TestSaveParamsBranchChange(OpenpilotTestCase):
   def _save(self, mocker, new_branch: str, old_branch: str | None, offroad: bool):
     import base64
@@ -105,15 +68,12 @@ class TestSaveParamsBranchChange(OpenpilotTestCase):
     sunnylinkd.saveParams({"UpdaterTargetBranch": base64.b64encode(new_branch.encode()).decode()})
     return params, system
 
-  def test_change_offroad_arms_and_fetches(self, mocker):
+  def test_change_offroad_fetches(self, mocker):
     params, system = self._save(mocker, "other", "sp1-odyssey", True)
     assert params.get("UpdaterTargetBranch") == "other"
-    assert params.get_bool("SunnylinkAutoRebootOnUpdate")
     system.assert_called_once_with("pkill -SIGHUP -f system.updated.updated")
 
   def test_same_branch_or_onroad_does_nothing(self, mocker):
     for new, old, offroad in (("sp1-odyssey", "sp1-odyssey", True), ("other", "sp1-odyssey", False)):
-      params, system = self._save(mocker, new, old, offroad)
-      assert not params.get_bool("SunnylinkAutoRebootOnUpdate")
+      _params, system = self._save(mocker, new, old, offroad)
       system.assert_not_called()
-      params.remove("SunnylinkAutoRebootOnUpdate")
