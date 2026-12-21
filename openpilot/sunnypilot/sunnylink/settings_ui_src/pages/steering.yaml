@@ -97,7 +97,7 @@ sections:
       title: Blinker Pause Mode
       description: 0 pause at once and resume after the delay. 1 resume as soon as the wheel is back on the planned path
         (at the latest after the delay). 2 also keep the lane below the speed with the signal on until you steer, the
-        plan leaves the lane or a lane change runs.
+        plan leaves the lane or a lane change runs. Mode 2 acts as mode 1 while "Use Lane Turn Desires" is on.
       options:
       - value: 0
         label: '0'
