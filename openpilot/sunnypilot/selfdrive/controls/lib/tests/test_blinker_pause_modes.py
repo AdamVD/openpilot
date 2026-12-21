@@ -219,6 +219,7 @@ class TestLeakyTimer(OpenpilotTestCase):
   def test_leak_arithmetic_at_the_boundary(self):
     d = Drive(2)
     assert not any(d.run(N_ENTRY - 1, left=True, tq=900))         # 0.09
+    assert ENTRY_LEAK == 3.0
     assert not d.step(left=True, tq=0)                            # 0.09 - 0.03 = 0.06
     out = d.run(4, left=True, tq=900)                             # 0.07 0.08 0.09 0.10
     assert out == [False, False, False, True]
@@ -356,23 +357,23 @@ class TestResume(OpenpilotTestCase):
 
   def test_each_term_alone_keeps_the_pause(self):
     cases = {
-      'signal still on': dict(v=FAST, left=True),
-      'hazards': dict(left=True, right=True),
-      'model None': dict(model=None),
-      'model NaN': dict(model=math.nan),
-      'wheel NaN': dict(wheel=math.nan, model=0.0),
-      'rate NaN': dict(rate=math.nan),
-      'torque NaN': dict(tq=math.nan),
-      'slow': dict(v=ALIGN_MIN_SPEED - 0.01),
-      'speed NaN': dict(v=math.nan),
-      'model far': dict(wheel=0.0, model=ALIGN_TOL + 0.01),
-      'model far neg': dict(wheel=0.0, model=-(ALIGN_TOL + 0.01)),
-      'wheel deep': dict(wheel=ALIGN_MAX_ANGLE + 0.01, model=ALIGN_MAX_ANGLE + 0.01),
-      'wheel deep neg': dict(wheel=-(ALIGN_MAX_ANGLE + 0.01), model=-(ALIGN_MAX_ANGLE + 0.01)),
-      'wheel fast': dict(rate=ALIGN_MAX_RATE + 0.01),
-      'wheel fast neg': dict(rate=-(ALIGN_MAX_RATE + 0.01)),
-      'hands': dict(tq=STEER_TORQUE + 1),
-      'hands neg': dict(tq=-(STEER_TORQUE + 1)),
+      'signal still on': {'v': FAST, 'left': True},
+      'hazards': {'left': True, 'right': True},
+      'model None': {'model': None},
+      'model NaN': {'model': math.nan},
+      'wheel NaN': {'wheel': math.nan, 'model': 0.0},
+      'rate NaN': {'rate': math.nan},
+      'torque NaN': {'tq': math.nan},
+      'slow': {'v': ALIGN_MIN_SPEED - 0.01},
+      'speed NaN': {'v': math.nan},
+      'model far': {'wheel': 0.0, 'model': ALIGN_TOL + 0.01},
+      'model far neg': {'wheel': 0.0, 'model': -(ALIGN_TOL + 0.01)},
+      'wheel deep': {'wheel': ALIGN_MAX_ANGLE + 0.01, 'model': ALIGN_MAX_ANGLE + 0.01},
+      'wheel deep neg': {'wheel': -(ALIGN_MAX_ANGLE + 0.01), 'model': -(ALIGN_MAX_ANGLE + 0.01)},
+      'wheel fast': {'rate': ALIGN_MAX_RATE + 0.01},
+      'wheel fast neg': {'rate': -(ALIGN_MAX_RATE + 0.01)},
+      'hands': {'tq': STEER_TORQUE + 1},
+      'hands neg': {'tq': -(STEER_TORQUE + 1)},
     }
     for name, kw in cases.items():
       i, d = self._resume_after(**kw)
@@ -393,7 +394,7 @@ class TestResume(OpenpilotTestCase):
     assert first_false(tail) == N_ALIGN - 1
 
   def test_no_alignment_resume_after_a_lane_change_hold(self):
-    i, d = self._resume_after(mode=2, pre=dict(lc=True))
+    i, d = self._resume_after(mode=2, pre={'lc': True})
     assert i == REF3 and d.b.last_end == 'delay'
 
   def test_lane_change_during_hold_blocks_alignment(self):
@@ -416,7 +417,7 @@ class TestResume(OpenpilotTestCase):
     for delay in (0, 1, 2, 3, 5):
       for mode in (1, 2):
         d, ref = Drive(mode, delay=delay), _ReferenceBlinker(delay=delay)
-        seq = [dict(left=True, tq=2000, model=None)] * 40 + [dict(model=None)] * 700   # model None: mode 2 holds at once
+        seq = [{'left': True, 'tq': 2000, 'model': None}] * 40 + [{'model': None}] * 700   # model None: mode 2 holds at once
         for kw in seq:
           out = d.step(**kw)
           r = ref.update(SimpleNamespace(vEgo=SLOW, leftBlinker=kw.get('left', False), rightBlinker=False))
@@ -496,7 +497,7 @@ class TestModeSwitch(OpenpilotTestCase):
     w = d.b.wait_timer
     d.b.mode = 0
     out = d.step()
-    assert out is True and abs(d.b.blinker_off_timer - (w - DT)) < 1e-9 and d.b.state == 'idle'
+    assert out is True and abs(d.b.blinker_off_timer - (w - DT)) < 1e-9 and d.b.state == 'idle' and d.b.last_end == 'mode0'
     tail = d.run(400)
     assert first_false(tail) == REF3 - 51
 
@@ -525,7 +526,7 @@ class TestModeSwitch(OpenpilotTestCase):
     for m in (3, -1, 7, 1.5, None, 'x'):
       d = Drive(m)
       ref = _ReferenceBlinker()
-      for kw in [dict(left=True, tq=0)] * 20 + [dict()] * 400:
+      for kw in [{'left': True, 'tq': 0}] * 20 + [{}] * 400:
         assert d.step(**kw) == ref.update(SimpleNamespace(vEgo=SLOW, leftBlinker=kw.get('left', False), rightBlinker=False))
 
 

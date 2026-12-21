@@ -78,7 +78,7 @@ class BlinkerPauseLateral:
     self.align_allowed = False      # set by ControlsExt: only with the stock model runner (DESIGN Note 5)
     self.state = IDLE
     self.hold_cause: str | None = None   # current hold: 'blinker' | 'steer' | 'plan' | 'laneChange' | 'mode0' (inherited); None in IDLE
-    self.last_end: str | None = None     # why the last hold ended: 'aligned' | 'delay'
+    self.last_end: str | None = None     # why the last hold ended: 'aligned' | 'delay' | 'mode0' (switched to mode 0)
     self.by_lane_change = False
     self.steer_timer = 0.0
     self.fast_timer = 0.0
@@ -113,6 +113,8 @@ class BlinkerPauseLateral:
       self.steer_timer = self.fast_timer = 0.0
     elif new == 0:
       self.blinker_off_timer = self.wait_timer if self.state == HOLD else 0.0
+      if self.state == HOLD:
+        self.last_end = 'mode0'      # handed to today's timer, which carries on with the same wait
       self.state = IDLE
       self.hold_cause = None
     self._mode_applied = new
