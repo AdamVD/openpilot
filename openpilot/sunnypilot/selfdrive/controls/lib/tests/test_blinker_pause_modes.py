@@ -890,6 +890,21 @@ class TestLeavingTheBandUpward(OpenpilotTestCase):
     p.b.mode = 2
     assert p.step(20 * CV.MPH_TO_MS + 0.3, left=True) == (False, False) and p.b.state == 'idle'
 
+  def test_the_upward_hold_starts_fresh(self):
+    # mutation run: the entry must not inherit since_c_end or by_lane_change from an earlier hold
+    p = _Pair(2, delay=3, align_allowed=True)
+    thr = 20 * CV.MPH_TO_MS
+    p.run(100, v=thr - 0.3, left=True)
+    p.step(thr - 0.3, left=True, lc=True)                            # a lane-change hold inside C ...
+    assert p.b.hold_cause == 'laneChange' and p.b.by_lane_change
+    p.run(400, v=thr + 0.3)                                          # ... ended by the delay
+    assert p.b.state == 'idle' and p.b.last_end == 'delay' and p.b.since_c_end > 3
+    p.run(100, v=thr - 0.3, left=True)                               # a new spell: lane keeping, then over the threshold
+    p.step(thr + 0.3, left=True)
+    assert p.b.hold_cause == 'blinker' and not p.b.by_lane_change and abs(p.b.since_c_end - DT) < 1e-9
+    p.run(50, v=thr + 0.3)                                           # signal off, on the path: may resume by alignment
+    assert p.b.last_end == 'aligned'
+
   def test_mode1_unaffected(self):
     for delay in (0, 1, 3, 10):
       p = _Pair(1, delay=delay)
