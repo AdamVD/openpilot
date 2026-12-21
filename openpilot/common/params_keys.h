@@ -155,6 +155,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"BlinkerLateralReengageDelay", {PERSISTENT | BACKUP, INT, "0"}},  // seconds
     {"BlinkerMinLateralControlSpeed", {PERSISTENT | BACKUP, INT, "20"}},  // MPH or km/h
     {"BlinkerPauseLateralControl", {PERSISTENT | BACKUP, INT, "0"}},
+    {"BlinkerPauseMode", {PERSISTENT | BACKUP, INT, "0"}},  // 0 shipped blinker pause | 1 resume early once the wheel is back on the model's path | 2 + keep the lane below the speed until the driver steers, the plan leaves the lane or a lane change runs
     {"CurveExitPauseLateralControl", {PERSISTENT | BACKUP, INT, "1"}},  // pause lateral while driver straightens out of a sharp curve (EPS resists assisted unwinds)
     {"SharpTurnPauseLateralControl", {PERSISTENT | BACKUP, INT, "1"}},  // pause lateral during sharp low-speed hand-steered maneuvers (parking lots; beyond LKAS torque authority)
     {"LatNudgeMode", {PERSISTENT, INT, "0"}},  // 0 shipped | 1 no pause on an outward nudge + debounced resume | 2 + plan-led early release on curve exits | 3 + yield on a nudge. Cycled by 4 LKAS presses

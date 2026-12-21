@@ -1,0 +1,664 @@
+"""
+Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+BlinkerPauseMode 1/2 (turn-signal hand-off, op1/blinker/DESIGN.md rev 2). Mode 0 is covered, unmodified, by
+test_blinker_pause_lateral.py; here it is the reference every other mode is compared against.
+"""
+import math
+import random
+from types import SimpleNamespace
+
+from opendbc.car.structs import car
+from openpilot.common.constants import CV
+from openpilot.common.params import Params
+from openpilot.common.test import OpenpilotTestCase
+import openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral as bpl
+from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import (
+  BlinkerPauseLateral, sanitize_blinker_mode, STEER_TORQUE, ENTRY_TIME, ENTRY_LEAK, FAST_TORQUE, FAST_TIME, LANE_MAX_ANGLE,
+  ALIGN_TOL, ALIGN_MAX_ANGLE, ALIGN_MAX_RATE, ALIGN_TIME, ALIGN_MIN_SPEED,
+)
+
+DT = 0.01
+SLOW = 5.0     # m/s, below the 20 mph threshold (8.94 m/s)
+FAST = 10.0    # m/s, above it
+N_ENTRY = round(ENTRY_TIME / DT)    # 10 frames
+N_FAST = round(FAST_TIME / DT)      # 3 frames
+N_ALIGN = round(ALIGN_TIME / DT)    # 20 frames
+
+
+class _ReferenceBlinker:
+  """Today's BlinkerPauseLateral.update (68e9c3cf0), verbatim arithmetic, as an independent oracle."""
+  def __init__(self, min_speed=20, delay=3, is_metric=False):
+    self.min_speed, self.reengage_delay, self.is_metric = min_speed, delay, is_metric
+    self.blinker_off_timer = 0.0
+
+  def update(self, CS, DT_CTRL=0.01):
+    one_blinker = CS.leftBlinker != CS.rightBlinker
+    min_speed_ms = self.min_speed * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS)
+    below_speed = CS.vEgo < min_speed_ms
+    if one_blinker and below_speed:
+      self.blinker_off_timer = self.reengage_delay
+    elif self.blinker_off_timer > 0:
+      self.blinker_off_timer -= DT_CTRL
+    return bool((one_blinker and below_speed) or self.blinker_off_timer > 0)
+
+
+def _ref_first_false(delay):
+  """Index (0-based, counted from the first frame after C) of today's first un-paused frame. Today's timer counts
+  down in float steps of 0.01, so a 3 s delay is 301 frames, not 300; every expectation below comes from here."""
+  r = _ReferenceBlinker(delay=delay)
+  r.update(SimpleNamespace(vEgo=SLOW, leftBlinker=True, rightBlinker=False))
+  off = SimpleNamespace(vEgo=SLOW, leftBlinker=False, rightBlinker=False)
+  return next(i for i in range(2000) if not r.update(off))
+
+
+REF = {d: _ref_first_false(d) for d in (0, 1, 2, 3, 5)}
+REF3 = REF[3]
+
+
+def make(mode, delay=3, min_speed=20, align_allowed=True, is_metric=False):
+  b = BlinkerPauseLateral()
+  b.enabled = True
+  b.is_metric = is_metric
+  b.min_speed = min_speed
+  b.reengage_delay = delay
+  b.mode = mode
+  b.align_allowed = align_allowed
+  return b
+
+
+class Drive:
+  """Steps one BlinkerPauseLateral with a real capnp carState and a fresh frame time per step."""
+  def __init__(self, mode, **kw):
+    self.b = make(mode, **kw)
+    self.t = 0
+    self.cs = car.CarState.new_message()
+
+  def step(self, v=SLOW, left=False, right=False, tq=0.0, wheel=0.0, rate=0.0, model=0.0, lc=False, offset=0.0, same_frame=False):
+    if not same_frame:
+      self.t += 1
+    cs = self.cs
+    cs.vEgo, cs.leftBlinker, cs.rightBlinker = v, left, right
+    cs.steeringTorque, cs.steeringAngleDeg, cs.steeringRateDeg = tq, wheel + offset, rate
+    return self.b.update(cs, frame_time=self.t, angle_offset_deg=offset, model_angle_deg=model, lane_change_active=lc)
+
+  def run(self, n, **kw):
+    return [self.step(**kw) for _ in range(n)]
+
+
+def first_false(seq):
+  return next((i for i, x in enumerate(seq) if not x), None)
+
+
+class TestModeTable(OpenpilotTestCase):
+  def test_mode0_is_todays_rule(self):
+    d = Drive(0)
+    assert all(d.run(50, left=True))                 # pause at once with C
+    tail = d.run(400)                                # C ends: 3 s delay
+    assert first_false(tail) == REF3 == 300 and not any(tail[REF3:])
+
+  def test_mode1_pause_starts_at_once_even_lane_keeping(self):
+    d = Drive(1)
+    assert d.step(left=True) is True
+    assert d.b.state == 'hold' and d.b.hold_cause == 'blinker'
+
+  def test_mode2_lane_keeping_is_not_paused(self):
+    d = Drive(2)
+    assert not any(d.run(500, left=True, tq=300, wheel=5.0, model=4.0))
+    assert d.b.state == 'idle'
+    assert not any(d.run(500, right=True, tq=-300, wheel=-5.0, model=-4.0))
+
+  def test_modes_1_and_2_resume_on_alignment(self):
+    for mode in (1, 2):
+      d = Drive(mode)
+      d.run(30, left=True, tq=2000)                  # paused (mode 2 via the fast path)
+      tail = d.run(400, wheel=2.0, model=1.0)
+      assert first_false(tail) == N_ALIGN - 1, (mode, first_false(tail))
+      assert d.b.last_end == 'aligned'
+
+  def test_disabled_never_pauses_any_mode(self):
+    for mode in (0, 1, 2):
+      d = Drive(mode)
+      d.b.enabled = False
+      assert not any(d.run(50, left=True, tq=2000, model=None, lc=True))
+
+
+class TestHandOffTriggers(OpenpilotTestCase):
+  def _onset(self, n=200, **kw):
+    d = Drive(2)
+    out = d.run(n, left=True, **kw)
+    return first_false([not x for x in out]), d
+
+  def test_steer_either_direction(self):
+    for tq in (STEER_TORQUE + 1, -(STEER_TORQUE + 1)):
+      i, d = self._onset(tq=tq)
+      assert i == N_ENTRY - 1, (tq, i)
+      assert d.b.hold_cause == 'steer'
+
+  def test_steer_threshold_is_strict(self):
+    i, _ = self._onset(tq=STEER_TORQUE)
+    assert i is None
+
+  def test_fast_path(self):
+    for tq in (FAST_TORQUE + 1, -(FAST_TORQUE + 1)):
+      i, d = self._onset(tq=tq)
+      assert i == N_FAST - 1, (tq, i)
+      assert d.b.hold_cause == 'steer'
+
+  def test_fast_threshold_is_strict(self):
+    i, _ = self._onset(tq=FAST_TORQUE)
+    assert i == N_ENTRY - 1                          # only the slow path
+
+  def test_fast_timer_resets_on_a_gap(self):
+    d = Drive(2)
+    out = [d.step(left=True, tq=t) for t in (1600, 1600, 0, 1600, 1600)]
+    assert not any(out)
+    assert d.step(left=True, tq=1600) is True
+
+  def test_wheel_cap(self):
+    i, _ = self._onset(wheel=LANE_MAX_ANGLE, model=0.0)
+    assert i is None
+    for w in (LANE_MAX_ANGLE + 0.1, -(LANE_MAX_ANGLE + 0.1)):
+      i, d = self._onset(wheel=w, model=0.0)
+      assert i == 0 and d.b.hold_cause == 'plan'
+
+  def test_wheel_cap_uses_offset_free_angle(self):
+    i, _ = self._onset(wheel=LANE_MAX_ANGLE, offset=5.0, model=0.0)   # raw reads 25
+    assert i is None
+    i, _ = self._onset(wheel=LANE_MAX_ANGLE + 0.1, offset=-5.0, model=0.0)   # raw reads 15.1
+    assert i == 0
+
+  def test_model_cap(self):
+    i, _ = self._onset(model=LANE_MAX_ANGLE)
+    assert i is None
+    for m in (LANE_MAX_ANGLE + 0.1, -(LANE_MAX_ANGLE + 0.1)):
+      i, d = self._onset(model=m)
+      assert i == 0 and d.b.hold_cause == 'plan'
+
+  def test_model_unavailable(self):
+    for m in (None, math.nan, math.inf):
+      i, d = self._onset(model=m)
+      assert i == 0 and d.b.hold_cause == 'plan', m
+
+  def test_wheel_non_finite(self):
+    for w in (math.nan, math.inf):
+      i, d = self._onset(wheel=w)
+      assert i == 0 and d.b.hold_cause == 'plan', w
+
+  def test_torque_non_finite_is_steering(self):
+    i, d = self._onset(tq=math.nan)
+    assert i == N_FAST - 1 and d.b.hold_cause == 'steer'
+
+  def test_lane_change(self):
+    i, d = self._onset(lc=True)
+    assert i == 0 and d.b.hold_cause == 'laneChange' and d.b.by_lane_change
+
+  def test_cause_precedence(self):
+    d = Drive(2)
+    d.run(N_FAST, left=True, tq=2000, model=None, lc=True)
+    assert d.b.hold_cause == 'laneChange'
+    d = Drive(2)
+    d.run(N_FAST, left=True, tq=2000, model=None)
+    assert d.b.hold_cause == 'plan'                  # plan fires on frame 1, before the fast path
+    d = Drive(2)
+    d.run(N_FAST - 1, left=True, tq=2000)
+    d.step(left=True, tq=2000, model=None)
+    assert d.b.hold_cause == 'steer'                 # both on the same frame: steer wins
+
+  def test_triggers_only_count_inside_C(self):
+    d = Drive(2)
+    assert not any(d.run(100, v=FAST, left=True, tq=2000, model=None, lc=True))   # above the threshold
+    assert not any(d.run(100, tq=2000, model=None, lc=True))                       # no signal
+    assert not any(d.run(100, left=True, right=True, tq=2000, model=None, lc=True))  # hazards
+
+
+class TestLeakyTimer(OpenpilotTestCase):
+  def test_leak_arithmetic_at_the_boundary(self):
+    d = Drive(2)
+    assert not any(d.run(N_ENTRY - 1, left=True, tq=900))         # 0.09
+    assert not d.step(left=True, tq=0)                            # 0.09 - 0.03 = 0.06
+    out = d.run(4, left=True, tq=900)                             # 0.07 0.08 0.09 0.10
+    assert out == [False, False, False, True]
+
+  def test_leak_rate(self):
+    d = Drive(2)
+    d.run(N_ENTRY - 1, left=True, tq=900)                         # 0.09
+    d.run(2, left=True, tq=0)                                     # 0.03
+    assert d.run(7, left=True, tq=900) == [False] * 6 + [True]    # 0.03 + 0.07
+
+  def test_leak_floor_is_zero(self):
+    d = Drive(2)
+    d.run(50, left=True, tq=0)
+    out = d.run(N_ENTRY, left=True, tq=900)
+    assert out == [False] * (N_ENTRY - 1) + [True]
+
+  def test_timers_reset_outside_C(self):
+    d = Drive(2)
+    d.run(N_ENTRY - 1, left=True, tq=900)
+    d.step(tq=900)                                                # signal off one frame: reset, not leak
+    assert d.run(N_ENTRY, left=True, tq=900) == [False] * (N_ENTRY - 1) + [True]
+    d = Drive(2)
+    d.run(N_FAST - 1, left=True, tq=2000)
+    d.step(v=FAST, left=True, tq=2000)
+    assert d.run(N_FAST, left=True, tq=2000) == [False] * (N_FAST - 1) + [True]
+
+  def test_timers_reset_after_a_hold(self):
+    d = Drive(2)
+    d.run(N_ENTRY, left=True, tq=900)
+    d.run(400)                                                    # resumed (aligned)
+    assert d.b.state == 'idle'
+    assert d.run(N_ENTRY, left=True, tq=900) == [False] * (N_ENTRY - 1) + [True]
+
+
+class TestHold(OpenpilotTestCase):
+  def test_holds_through_C(self):
+    d = Drive(2)
+    d.run(N_ENTRY, left=True, tq=900)
+    assert all(d.run(1000, left=True, tq=0, wheel=0.0, model=0.0))   # quiet and aligned but C: still paused
+    assert d.b.state == 'hold'
+
+  def test_one_frame_C_with_lane_change_lasts_the_full_delay(self):
+    ref = _ReferenceBlinker()
+    d = Drive(2)
+    out, rout = [], []
+    for i in range(400):
+      v = SLOW if i == 10 else FAST
+      out.append(d.step(v=v, left=True, lc=True))
+      cs = SimpleNamespace(vEgo=v, leftBlinker=True, rightBlinker=False)
+      rout.append(ref.update(cs))
+    assert out == rout
+    assert sum(out) == 1 + REF3 and out[10] and out[10 + REF3] and not out[11 + REF3]
+    assert d.b.last_end == 'delay'
+
+  def test_one_frame_C_mode2_sets_the_wait_on_entry(self):
+    d = Drive(2, delay=2)
+    d.b.wait_timer = -5.0                                         # stale value from an earlier hold
+    d.step(left=True, tq=2000)
+    d.step(left=True, tq=2000)
+    assert d.step(left=True, tq=2000) is True                     # entered on this frame (fast path)
+    assert d.b.wait_timer == 2
+    tail = d.run(300, v=FAST, left=True)
+    assert first_false(tail) == REF[2]
+
+  def test_c_returning_while_waiting(self):
+    d = Drive(1)
+    d.run(10, left=True)
+    d.run(100, model=None)                                        # waiting, not aligned
+    assert d.step(left=True) is True
+    assert d.b.wait_timer == 3
+    tail = d.run(400, model=None)
+    assert first_false(tail) == REF3
+
+  def test_c_returning_resets_alignment(self):
+    d = Drive(1)
+    d.run(10, left=True)
+    assert all(d.run(N_ALIGN - 5))
+    d.step(left=True)
+    tail = d.run(100)
+    assert first_false(tail) == N_ALIGN - 1
+
+  def test_side_flip_without_an_off_frame(self):
+    for mode in (1, 2):
+      d = Drive(mode)
+      d.run(N_ENTRY, left=True, tq=900)
+      assert all(d.run(100, right=True))
+      assert d.b.state == 'hold'
+    d = Drive(2)
+    d.run(N_ENTRY - 1, left=True, tq=900)
+    assert d.step(right=True, tq=900) is True                     # the flip does not reset the entry timer
+
+  def test_hazards(self):
+    d = Drive(1)
+    assert not any(d.run(50, left=True, right=True))
+    d.run(10, left=True)
+    tail = d.run(400, left=True, right=True)                      # hazards: C ends, but blinkers are on
+    assert first_false(tail) == REF3 and d.b.last_end == 'delay'
+
+  def test_speed_hovering_at_the_threshold(self):
+    thr = 20 * CV.MPH_TO_MS
+    for mode in (1, 2):
+      d = Drive(mode)
+      ref = _ReferenceBlinker()
+      for i in range(2000):
+        v = thr - 1e-3 if (i // 3) % 2 else thr + 1e-3
+        out = d.step(v=v, left=True, model=None)
+        r = ref.update(SimpleNamespace(vEgo=v, leftBlinker=True, rightBlinker=False))
+        assert out == r, (mode, i)                  # mode 2: model None is the plan cause, so it pauses with C
+
+  def test_metric_threshold(self):
+    d = Drive(1, is_metric=True, min_speed=30)
+    assert d.step(v=30 * CV.KPH_TO_MS - 0.01, left=True) is True
+    d = Drive(1, is_metric=True, min_speed=30)
+    assert d.step(v=30 * CV.KPH_TO_MS + 0.01, left=True) is False
+
+
+class TestResume(OpenpilotTestCase):
+  def _resume_after(self, mode=1, pre=None, **kw):
+    d = Drive(mode)
+    d.run(10, left=True, **(pre or {}))
+    tail = d.run(400, **kw)
+    return first_false(tail), d
+
+  def test_aligned_resumes_after_align_time(self):
+    i, d = self._resume_after()
+    assert i == N_ALIGN - 1 and d.b.last_end == 'aligned'
+
+  def test_boundaries_still_aligned(self):
+    i, _ = self._resume_after(wheel=ALIGN_MAX_ANGLE, model=ALIGN_MAX_ANGLE - ALIGN_TOL, rate=ALIGN_MAX_RATE, tq=STEER_TORQUE,
+                              v=ALIGN_MIN_SPEED)
+    assert i == N_ALIGN - 1
+    i, _ = self._resume_after(wheel=-ALIGN_MAX_ANGLE, model=-ALIGN_MAX_ANGLE + ALIGN_TOL, rate=-ALIGN_MAX_RATE,
+                              tq=-STEER_TORQUE)
+    assert i == N_ALIGN - 1
+
+  def test_each_term_alone_keeps_the_pause(self):
+    cases = {
+      'signal still on': dict(v=FAST, left=True),
+      'hazards': dict(left=True, right=True),
+      'model None': dict(model=None),
+      'model NaN': dict(model=math.nan),
+      'wheel NaN': dict(wheel=math.nan, model=0.0),
+      'rate NaN': dict(rate=math.nan),
+      'torque NaN': dict(tq=math.nan),
+      'slow': dict(v=ALIGN_MIN_SPEED - 0.01),
+      'speed NaN': dict(v=math.nan),
+      'model far': dict(wheel=0.0, model=ALIGN_TOL + 0.01),
+      'model far neg': dict(wheel=0.0, model=-(ALIGN_TOL + 0.01)),
+      'wheel deep': dict(wheel=ALIGN_MAX_ANGLE + 0.01, model=ALIGN_MAX_ANGLE + 0.01),
+      'wheel deep neg': dict(wheel=-(ALIGN_MAX_ANGLE + 0.01), model=-(ALIGN_MAX_ANGLE + 0.01)),
+      'wheel fast': dict(rate=ALIGN_MAX_RATE + 0.01),
+      'wheel fast neg': dict(rate=-(ALIGN_MAX_RATE + 0.01)),
+      'hands': dict(tq=STEER_TORQUE + 1),
+      'hands neg': dict(tq=-(STEER_TORQUE + 1)),
+    }
+    for name, kw in cases.items():
+      i, d = self._resume_after(**kw)
+      assert i == REF3 and d.b.last_end == 'delay', (name, i)
+
+  def test_runner_gate(self):
+    d = Drive(1, align_allowed=False)
+    d.run(10, left=True)
+    tail = d.run(400)
+    assert first_false(tail) == REF3 and d.b.last_end == 'delay'
+
+  def test_alignment_must_be_continuous(self):
+    d = Drive(1)
+    d.run(10, left=True)
+    d.run(N_ALIGN - 1)
+    d.step(tq=STEER_TORQUE + 1)
+    tail = d.run(100)
+    assert first_false(tail) == N_ALIGN - 1
+
+  def test_no_alignment_resume_after_a_lane_change_hold(self):
+    i, d = self._resume_after(mode=2, pre=dict(lc=True))
+    assert i == REF3 and d.b.last_end == 'delay'
+
+  def test_lane_change_during_hold_blocks_alignment(self):
+    d = Drive(1)
+    d.run(5, left=True)
+    d.run(5, left=True, lc=True)
+    assert d.b.by_lane_change
+    tail = d.run(400)
+    assert first_false(tail) == REF3
+
+  def test_lane_change_after_C_blocks_too(self):
+    # conservative reading (IMPL.md Q2): a lane change seen at any point of the hold forbids the alignment resume
+    d = Drive(1)
+    d.run(5, left=True)
+    d.run(5)
+    tail = d.run(400, lc=True)
+    assert first_false(tail) == REF3 - 5 and d.b.by_lane_change and d.b.last_end == 'delay'
+
+  def test_delay_resume_is_frame_identical_to_mode0(self):
+    for delay in (0, 1, 2, 3, 5):
+      for mode in (1, 2):
+        d, ref = Drive(mode, delay=delay), _ReferenceBlinker(delay=delay)
+        seq = [dict(left=True, tq=2000, model=None)] * 40 + [dict(model=None)] * 700   # model None: mode 2 holds at once
+        for kw in seq:
+          out = d.step(**kw)
+          r = ref.update(SimpleNamespace(vEgo=SLOW, leftBlinker=kw.get('left', False), rightBlinker=False))
+          assert out == r, (delay, mode)
+
+  def test_delay_zero_and_alignment(self):
+    d = Drive(1, delay=0)
+    d.run(5, left=True)
+    assert d.step() is False and d.b.last_end == 'delay'
+
+  def test_since_c_end_and_state(self):
+    d = Drive(1)
+    d.run(5, left=True)
+    assert d.b.since_c_end == 0.0
+    d.run(N_ALIGN)
+    assert d.b.state == 'idle' and abs(d.b.since_c_end - ALIGN_TIME) < 1e-9
+
+
+class TestFrameGuard(OpenpilotTestCase):
+  def test_same_frame_steps_once(self):
+    for mode in (1, 2):
+      d = Drive(mode)
+      d.run(20, left=True, tq=2000)
+      outs = []
+      for _ in range(400):
+        a = d.step(model=None)
+        b = d.step(model=None, same_frame=True)
+        assert a == b
+        outs.append(a)
+      assert first_false(outs) == REF3
+
+  def test_same_frame_does_not_advance_entry(self):
+    d = Drive(2)
+    for _ in range(N_ENTRY - 1):
+      d.step(left=True, tq=900)
+      d.step(left=True, tq=900, same_frame=True)
+    assert d.step(left=True, tq=900) is True
+
+  def test_none_frame_time_steps_every_call(self):
+    b = make(1)
+    cs = car.CarState.new_message()
+    cs.vEgo, cs.leftBlinker = SLOW, True
+    b.update(cs)
+    cs.leftBlinker = False
+    outs = [b.update(cs) for _ in range(400)]
+    assert first_false(outs) == REF3                               # old-style update(CS): model None -> delay only
+
+
+class TestModeSwitch(OpenpilotTestCase):
+  def test_0_to_1_mid_delay(self):
+    d = Drive(0)
+    d.run(10, left=True)
+    d.run(100)
+    t0 = d.b.blinker_off_timer
+    d.b.mode = 1
+    assert d.step(model=None) is True
+    assert d.b.state == 'hold' and d.b.hold_cause == 'mode0' and abs(d.b.wait_timer - (t0 - DT)) < 1e-9
+    tail = d.run(400)                                             # aligned, but the inherited hold ends by delay only
+    assert first_false(tail) == REF3 - 101
+
+  def test_0_to_2_when_idle(self):
+    d = Drive(0)
+    d.run(10)
+    d.b.mode = 2
+    assert d.step(left=True) is False and d.b.state == 'idle'
+
+  def test_0_to_1_during_C(self):
+    d = Drive(0)
+    d.run(10, left=True)
+    d.b.mode = 1
+    assert d.step(left=True) is True and d.b.state == 'hold'
+
+  def test_1_to_0_mid_wait(self):
+    d = Drive(1)
+    d.run(10, left=True)
+    d.run(50, model=None)
+    w = d.b.wait_timer
+    d.b.mode = 0
+    out = d.step()
+    assert out is True and abs(d.b.blinker_off_timer - (w - DT)) < 1e-9 and d.b.state == 'idle'
+    tail = d.run(400)
+    assert first_false(tail) == REF3 - 51
+
+  def test_2_to_0_when_idle(self):
+    d = Drive(2)
+    d.run(10, left=True)                                          # C but not paused (lane keeping)
+    d.b.mode = 0
+    d.b.blinker_off_timer = 0.0
+    assert d.step() is False and d.b.blinker_off_timer == 0.0
+    d = Drive(2)
+    d.run(10, left=True)
+    d.b.mode = 0
+    assert d.step(left=True) is True and d.b.blinker_off_timer == 3   # today's code takes over with C
+
+  def test_1_to_2_keeps_the_state(self):
+    d = Drive(1)
+    d.run(10, left=True)
+    d.b.mode = 2
+    assert d.step(left=True) is True and d.b.state == 'hold' and d.b.hold_cause == 'blinker'
+    tail = d.run(400)
+    assert first_false(tail) == N_ALIGN - 1
+    d.b.mode = 1
+    assert d.step(left=True) is True and d.b.hold_cause == 'blinker'   # mode 1 pauses at once
+
+  def test_bad_mode_is_mode0(self):
+    for m in (3, -1, 7, 1.5, None, 'x'):
+      d = Drive(m)
+      ref = _ReferenceBlinker()
+      for kw in [dict(left=True, tq=0)] * 20 + [dict()] * 400:
+        assert d.step(**kw) == ref.update(SimpleNamespace(vEgo=SLOW, leftBlinker=kw.get('left', False), rightBlinker=False))
+
+
+class TestSanitize(OpenpilotTestCase):
+  def test_sanitize(self):
+    good = [(0, 0), (1, 1), (2, 2), ('1', 1), (' 2 ', 2), (b'2', 2), (2.0, 2), (1.0, 1)]
+    for raw, want in good:
+      assert sanitize_blinker_mode(raw) == want, raw
+    for raw in (3, -1, 100, True, False, None, 1.5, 'abc', b'\xff', [], math.nan):
+      assert sanitize_blinker_mode(raw) == 0, raw
+
+  def test_get_params_reads_the_param(self):
+    params = Params()
+    b = BlinkerPauseLateral()
+    assert b.mode == 0                                            # registered default
+    for raw, want in ((2, 2), (1, 1), (0, 0), (5, 0)):
+      params.put("BlinkerPauseMode", raw, block=True)
+      b.get_params()
+      assert b.mode == want, raw
+
+
+def _random_sequence(rng: random.Random, n: int):
+  """carState-like frames with blinker spells, threshold crossings, torque bursts, wheel/model excursions and
+  missing/NaN model angles, built as segments so that the interesting states actually occur."""
+  thr = 20 * CV.MPH_TO_MS
+  frames = []
+  v = rng.uniform(2.0, 12.0)
+  wheel = 0.0
+  while len(frames) < n:
+    seg = rng.randint(5, 250)
+    blink = rng.choice(['none', 'none', 'left', 'right', 'both', 'flip'])
+    v_target = rng.choice([rng.uniform(0.0, thr - 0.5), rng.uniform(thr - 0.3, thr + 0.3), rng.uniform(thr, 15.0), 2.4, 2.6])
+    tq_mode = rng.choice(['quiet', 'quiet', 'light', 'burst', 'fast', 'nan'])
+    model_mode = rng.choice(['track', 'track', 'track', 'off', 'none', 'nan', 'big'])
+    lc = rng.random() < 0.12
+    rate_base = rng.choice([0.0, 10.0, 60.0])
+    for k in range(seg):
+      v += (v_target - v) * 0.05 + rng.gauss(0, 0.02)
+      wheel += rng.gauss(0, 1.5) - 0.02 * wheel
+      if rng.random() < 0.01:
+        wheel = rng.uniform(-60, 60)
+      left = blink in ('left', 'both') or (blink == 'flip' and k < seg // 2)
+      right = blink in ('right', 'both') or (blink == 'flip' and k >= seg // 2)
+      if tq_mode == 'quiet':
+        tq = rng.gauss(0, 150)
+      elif tq_mode == 'light':
+        tq = rng.gauss(0, 500)
+      elif tq_mode == 'burst':
+        tq = rng.choice([1, -1]) * rng.uniform(700, 1100) if rng.random() < 0.6 else rng.gauss(0, 200)
+      elif tq_mode == 'fast':
+        tq = rng.choice([1, -1]) * rng.uniform(1400, 2500)
+      else:
+        tq = math.nan if rng.random() < 0.3 else rng.gauss(0, 300)
+      if model_mode == 'track':
+        model = wheel + rng.gauss(0, 2)
+      elif model_mode == 'off':
+        model = wheel + rng.uniform(-30, 30)
+      elif model_mode == 'none':
+        model = None if rng.random() < 0.5 else wheel
+      elif model_mode == 'nan':
+        model = math.nan if rng.random() < 0.5 else wheel
+      else:
+        model = rng.uniform(-40, 40)
+      rate = rng.gauss(0, rate_base) if rng.random() > 0.002 else math.nan
+      w = wheel if rng.random() > 0.002 else math.nan
+      frames.append((max(v, 0.0), left, right, tq, w, rate, model, lc))
+  return frames[:n]
+
+
+class TestInvariantProperty(OpenpilotTestCase):
+  SEQS = 200
+  FRAMES = 3000
+
+  def _check(self, mode_switching: bool):
+    rng = random.Random(20261220 + int(mode_switching))
+    counts = {'frames': 0, 'ref_pause': 0, 'newly_on': {1: 0, 2: 0}, 'aligned': {1: 0, 2: 0}, 'causes': set(), 'dup': 0}
+    for s in range(self.SEQS):
+      delay = rng.choice([0, 1, 2, 3, 3, 5])
+      ref = _ReferenceBlinker(delay=delay)
+      m0 = make(0, delay=delay)
+      ms = {1: make(1, delay=delay), 2: make(2, delay=delay)}
+      offset = rng.uniform(-3, 3)
+      for i, (v, left, right, tq, wheel, rate, model, lc) in enumerate(_random_sequence(rng, self.FRAMES)):
+        cs = SimpleNamespace(vEgo=v, leftBlinker=left, rightBlinker=right, steeringTorque=tq,
+                             steeringAngleDeg=wheel + offset, steeringRateDeg=rate)
+        r = ref.update(cs)
+        assert m0.update(cs, frame_time=i, angle_offset_deg=offset, model_angle_deg=model, lane_change_active=lc) == r, (s, i)
+        if mode_switching and rng.random() < 0.004:
+          for b in ms.values():
+            b.mode = rng.choice([0, 1, 2])
+        for k, b in ms.items():
+          prev_state = b.state
+          out = b.update(cs, frame_time=i, angle_offset_deg=offset, model_angle_deg=model, lane_change_active=lc)
+          assert (not out) or r, f"mode {k} paused where mode 0 does not: seq {s} frame {i}"
+          if b.mode in (1, 2) and rng.random() < 0.01:          # mode 0 is today's code: no frame guard
+            counts['dup'] += 1
+            assert b.update(cs, frame_time=i, angle_offset_deg=offset, model_angle_deg=model, lane_change_active=lc) == out
+          if r and not out:
+            counts['newly_on'][k] += 1
+          if prev_state == 'hold' and b.state == 'idle' and b.last_end == 'aligned':
+            counts['aligned'][k] += 1
+          if b.hold_cause:
+            counts['causes'].add(b.hold_cause)
+        counts['frames'] += 1
+        counts['ref_pause'] += r
+    print(f"\nproperty (switching={mode_switching}): {counts}")
+    assert counts['frames'] == self.SEQS * self.FRAMES
+    assert 0.05 * counts['frames'] < counts['ref_pause'] < 0.95 * counts['frames']
+    for k in (1, 2):
+      assert counts['newly_on'][k] > 1000, counts
+    assert counts['causes'] >= {'blinker', 'steer', 'plan', 'laneChange'} | ({'mode0'} if mode_switching else set())
+    assert counts['dup'] > 1000
+    return counts
+
+  def test_new_modes_pause_only_where_mode0_does(self):
+    c = self._check(False)
+    assert c['aligned'][1] > 50 and c['aligned'][2] > 50, c
+
+  def test_invariant_with_mode_switches(self):
+    self._check(True)
+
+  def test_mode1_without_alignment_equals_mode0(self, monkeypatch):
+    monkeypatch.setattr(bpl, 'ALIGN_TOL', -1.0)
+    rng = random.Random(7)
+    pauses = 0
+    for s in range(self.SEQS):
+      delay = rng.choice([0, 1, 2, 3, 5])
+      ref, b = _ReferenceBlinker(delay=delay), make(1, delay=delay)
+      for i, (v, left, right, tq, wheel, rate, model, lc) in enumerate(_random_sequence(rng, self.FRAMES)):
+        cs = SimpleNamespace(vEgo=v, leftBlinker=left, rightBlinker=right, steeringTorque=tq, steeringAngleDeg=wheel,
+                             steeringRateDeg=rate)
+        r = ref.update(cs)
+        assert b.update(cs, frame_time=i, angle_offset_deg=0.0, model_angle_deg=model, lane_change_active=lc) == r, (s, i)
+        pauses += r
+      assert b.last_end != 'aligned'
+    assert pauses > 10000
