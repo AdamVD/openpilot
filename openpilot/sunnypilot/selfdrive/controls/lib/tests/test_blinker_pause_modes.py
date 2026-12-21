@@ -577,6 +577,15 @@ class TestModeSwitch(OpenpilotTestCase):
     d.run(10, left=True)                                          # C but not paused (lane keeping)
     d.b.mode = 0
     d.b.blinker_off_timer = 0.0
+    # the handoff leaves today's timer where today's code would have it: inside C that is always the delay, whether or not
+    # mode 2 had taken the pause (fix round 2; the earlier expectation, 0 when idle inside C, was a spec error in Note 2)
+    ref = _ReferenceBlinker(delay=3)
+    ref.update(SimpleNamespace(vEgo=SLOW, leftBlinker=True, rightBlinker=False))
+    assert ref.update(SimpleNamespace(vEgo=SLOW, leftBlinker=False, rightBlinker=False)) is True
+    assert d.step() is True and d.b.blinker_off_timer == ref.blinker_off_timer == 3 - DT
+    d = Drive(2)
+    d.run(10)                                                     # no C on the last step: nothing to hand over
+    d.b.mode = 0
     assert d.step() is False and d.b.blinker_off_timer == 0.0
     d = Drive(2)
     d.run(10, left=True)
@@ -972,13 +981,14 @@ class TestInvariantProperty(OpenpilotTestCase):
     seqs = seqs or self.SEQS
     rng = random.Random(20261220 + int(mode_switching) + 2 * int(param_switching))
     counts = {'frames': 0, 'ref_pause': 0, 'newly_on': {1: 0, 2: 0}, 'aligned': {1: 0, 2: 0}, 'causes': set(), 'dup': 0,
-              'param_changes': 0, 'disabled_frames': 0, 'upper_edge_entries': 0, 'ltd_entries': 0}
+              'param_changes': 0, 'disabled_frames': 0, 'upper_edge_entries': 0, 'ltd_entries': 0, 'f9_checked': 0}
     for s in range(seqs):
       delay = rng.choice([0, 1, 2, 3, 3, 5])
       ref = _ReferenceBlinker(delay=delay)
       m0 = make(0, delay=delay)
       ms = {1: make(1, delay=delay), 2: make(2, delay=delay)}
       offset = rng.uniform(-3, 3)
+      one_since_C = False      # exactly one blinker (either side) on every frame since the last enabled C frame
       for i, (v, left, right, tq, wheel, rate, model, lc) in enumerate(_random_sequence(rng, self.FRAMES)):
         cs = SimpleNamespace(vEgo=v, leftBlinker=left, rightBlinker=right, steeringTorque=tq,
                              steeringAngleDeg=wheel + offset, steeringRateDeg=rate)
@@ -1001,6 +1011,12 @@ class TestInvariantProperty(OpenpilotTestCase):
             elif b is not ref:
               b.lane_turn_desire = val
         counts['disabled_frames'] += not ref.enabled
+        one = left != right
+        C_ref = one and v < ref.min_speed * (CV.KPH_TO_MS if ref.is_metric else CV.MPH_TO_MS)
+        if ref.enabled and C_ref:
+          one_since_C = True
+        elif not one:
+          one_since_C = False
         r = ref.update(cs)
         assert m0.update(cs, frame_time=i, angle_offset_deg=offset, model_angle_deg=model, lane_change_active=lc) == r, (s, i)
         if mode_switching and rng.random() < 0.004:
@@ -1015,6 +1031,16 @@ class TestInvariantProperty(OpenpilotTestCase):
             assert b.update(cs, frame_time=i, angle_offset_deg=offset, model_angle_deg=model, lane_change_active=lc) == out
           if r and not out:
             counts['newly_on'][k] += 1
+          # F9 (DESIGN rev 3, "leaving the band upward"): after C ends with exactly one blinker on throughout (side flips
+          # allowed: C itself is side-agnostic), mode 2 pauses wherever mode 0 does. Scoped out, on purpose: (1) hazards
+          # ending C -- both blinkers on is not a signal, no hold is the specified behaviour; (2) signal off below the
+          # threshold with the wheel never taken, then on again at/above it -- lateral is on when the signal returns
+          # above 20 mph, so the lane-change logic arms through its ordinary path; nothing to restore, so no pause.
+          # No exception for an alignment resume: with a blinker on it cannot fire.
+          if (k == 2 and b.mode == 2 and not b.lane_turn_desire and ref.enabled and not C_ref and one_since_C and r):
+            counts['f9_checked'] += 1
+            assert out, f"F9: mode 2 on where mode 0 pauses after C ended with the signal on: seq {s} frame {i}"
+
           if k == 2 and prev_state == 'idle' and b.state == 'hold' and b.hold_cause == 'blinker' and b.mode == 2:
             if b.lane_turn_desire:
               counts['ltd_entries'] += 1                        # mode 2 entered as mode 1 (LaneTurnDesire)
@@ -1033,6 +1059,7 @@ class TestInvariantProperty(OpenpilotTestCase):
       assert counts['newly_on'][k] > 1000, counts
     assert counts['causes'] >= {'blinker', 'steer', 'plan', 'laneChange', 'slow'} | ({'mode0'} if mode_switching else set())
     assert counts['dup'] > 1000
+    assert counts['f9_checked'] > 1000, counts
     if param_switching:
       assert counts['param_changes'] > 1000 and counts['disabled_frames'] > 10000, counts
       assert counts['upper_edge_entries'] > 10 and counts['ltd_entries'] > 10, counts

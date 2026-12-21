@@ -125,7 +125,9 @@ class BlinkerPauseLateral:
         self.hold_cause = None
       self.steer_timer = self.fast_timer = 0.0
     elif new == 0:
-      self.blinker_off_timer = self.wait_timer if self.state == HOLD else 0.0
+      # today's timer as today's code would have it: the delay on (and right after) a C frame, held or not. In IDLE,
+      # wait_timer mirrors it on C frames; in mode 1 IDLE with prev_C only follows a same-frame 2 -> 1 switch.
+      self.blinker_off_timer = self.wait_timer if (self.state == HOLD or self.prev_C) else 0.0
       if self.state == HOLD:
         self.last_end = 'mode0'      # handed to today's timer, which carries on with the same wait
       self.state = IDLE
