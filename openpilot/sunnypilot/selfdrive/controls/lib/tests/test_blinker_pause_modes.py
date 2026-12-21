@@ -665,6 +665,16 @@ class TestRev3Edges(OpenpilotTestCase):
     assert not any(d.run(50, v=19.9 * mph, left=True))              # just below 20 mph: lane keeping
     assert d.step(v=20.1 * mph, left=True) is True                  # crossing 20 mph inside C: today's entry
 
+  def test_upper_edge_exactly_at_20_mph(self):
+    # capnp vEgo is float32, so the exact boundary goes through a plain namespace (mutation run: >= -> > survived)
+    def cs(v):
+      return SimpleNamespace(vEgo=v, leftBlinker=True, rightBlinker=False, steeringTorque=0.0, steeringAngleDeg=0.0,
+                             steeringRateDeg=0.0)
+    b = make(2, min_speed=25)
+    assert b.update(cs(bpl.LANE_CHANGE_SPEED_MIN), frame_time=0, model_angle_deg=0.0) is True and b.hold_cause == 'blinker'
+    b = make(2, min_speed=25)
+    assert b.update(cs(math.nextafter(bpl.LANE_CHANGE_SPEED_MIN, 0.0)), frame_time=0, model_angle_deg=0.0) is False
+
   def test_lower_edge_slow(self):
     d = Drive(2)
     assert d.step(v=PLAN_MIN_SPEED - 0.1, left=True) is True and d.b.hold_cause == 'slow'
