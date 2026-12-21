@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 BlinkerPauseMode 1/2 (turn-signal hand-off, op1/blinker/DESIGN.md rev 2). Mode 0 is covered, unmodified, by
 test_blinker_pause_lateral.py; here it is the reference every other mode is compared against.
 """
+import itertools
 import math
 import random
 from types import SimpleNamespace
@@ -266,7 +267,8 @@ class TestLeakyTimer(OpenpilotTestCase):
     assert d.run(N_ENTRY, left=True, tq=900) == [False] * (N_ENTRY - 1) + [True]
     d = Drive(2)
     d.run(N_FAST - 1, left=True, tq=2000)
-    d.step(v=FAST, left=True, tq=2000)
+    d.step(left=True, right=True, tq=2000)                        # hazards one frame: C off without a hold (rev 3: a C end
+    assert d.b.state == 'idle'                                    # by speed with the signal on now starts one, F9)
     assert d.run(N_FAST, left=True, tq=2000) == [False] * (N_FAST - 1) + [True]
 
   def test_timers_reset_after_a_hold(self):
@@ -703,6 +705,199 @@ class TestRev3Edges(OpenpilotTestCase):
     d = Drive(1)
     d.step(left=True, lc=True)
     assert d.b.by_lane_change and first_false(d.run(400)) == REF3
+
+
+class _Pair:
+  """The verbatim copy of today's code and one BlinkerPauseLateral, stepped on the same float64 frames (lane keeping
+  conditions by default: model on the wheel, quiet hands)."""
+  def __init__(self, mode, delay=3, min_speed=20, align_allowed=False, **kw):
+    self.ref = _ReferenceBlinker(min_speed=min_speed, delay=delay)
+    self.b = make(mode, delay=delay, min_speed=min_speed, align_allowed=align_allowed, **kw)
+    self.t = 0
+    self.log = []
+
+  def step(self, v, left=False, right=False, tq=0.0, wheel=0.0, model=0.0, lc=False, same_frame=False):
+    if not same_frame:
+      self.t += 1
+    cs = SimpleNamespace(vEgo=v, leftBlinker=left, rightBlinker=right, steeringTorque=tq, steeringAngleDeg=wheel, steeringRateDeg=0.0)
+    r = self.ref.update(cs) if not same_frame else self.log[-1][0]
+    out = self.b.update(cs, frame_time=self.t, model_angle_deg=model, lane_change_active=lc)
+    if not same_frame:
+      self.log.append((r, out))
+    return r, out
+
+  def run(self, n, **kw):
+    return [self.step(**kw) for _ in range(n)]
+
+
+def _toggles(xs):
+  return sum(a != b for a, b in itertools.pairwise(xs))
+
+
+def _approach_and_cross(p, thr, left=True, right=False, after=600, cross_left=None, cross_right=None):
+  """Lane keeping below thr with the signal on, then over thr with it still on; returns the crossing frame's index."""
+  below, above = thr - 0.3, thr + 0.3
+  assert not any(o for _, o in p.run(100, v=below, left=left, right=right))       # mode 2 keeps the lane inside C
+  i = len(p.log)
+  p.step(above, left=left if cross_left is None else cross_left, right=right if cross_right is None else cross_right)
+  p.run(after, v=above, left=left if cross_left is None else cross_left, right=right if cross_right is None else cross_right)
+  return i
+
+
+class TestLeavingTheBandUpward(OpenpilotTestCase):
+  """DESIGN rev 3, "leaving the band upward with the signal still on" (fix round 2, F9)."""
+
+  def test_frame_identical_to_mode0_after_the_crossing(self):
+    for min_mph in (15, 20):
+      thr = min_mph * CV.MPH_TO_MS
+      for delay in (0, 1, 3, 10):
+        p = _Pair(2, delay=delay, min_speed=min_mph)
+        i = _approach_and_cross(p, thr, after=delay * 100 + 300)
+        p.run(400, v=thr + 0.3)                                     # signal off afterwards, alignment impossible
+        assert [r for r, _ in p.log[i:]] == [o for _, o in p.log[i:]], (min_mph, delay)
+        if delay == 0:
+          assert p.log[i] == (False, False)                         # mode 0 is not paused on that frame: neither is mode 2
+        else:
+          assert p.log[i] == (True, True) and p.b.last_end == 'delay'
+        assert sum(o for _, o in p.log[i:]) == sum(r for r, _ in p.log[i:])
+
+  def test_the_hold_is_cause_blinker_and_starts_on_the_crossing_frame(self):
+    p = _Pair(2, delay=3)
+    thr = 20 * CV.MPH_TO_MS
+    p.run(100, v=thr - 0.3, left=True)
+    assert p.b.state == 'idle'
+    assert p.step(thr + 0.3, left=True) == (True, True)
+    assert p.b.state == 'hold' and p.b.hold_cause == 'blinker'
+
+  def test_min_speed_25_the_entry_was_already_todays(self):
+    # with min_speed 25 mph the band ends at 20 mph (today's entry inside C); 25 mph is crossed from that hold
+    p = _Pair(2, delay=3, min_speed=25)
+    p.run(100, v=15 * CV.MPH_TO_MS, left=True)
+    assert p.b.state == 'idle'
+    i = len(p.log)
+    for k in range(400):                                             # accelerate 18 -> 28 mph with the signal on
+      p.step((18 + k * 10 / 400) * CV.MPH_TO_MS, left=True)
+    p.run(500, v=28 * CV.MPH_TO_MS)
+    j = next(n for n in range(i, len(p.log)) if p.log[n][1])
+    assert p.log[j][0] and all(r == o for r, o in p.log[j:])
+    assert 19.9 < (18 + (j - i) * 10 / 400) < 20.1
+
+  def test_alignment_still_needs_both_blinkers_off(self):
+    p = _Pair(2, delay=3, align_allowed=True)
+    thr = 20 * CV.MPH_TO_MS
+    i = _approach_and_cross(p, thr, after=150)                       # signal still on: alignment ruled out
+    assert all(r == o for r, o in p.log[i:])
+    k = len(p.log)
+    p.run(100, v=thr + 0.3)                                          # signal off, on the path: may end early, as mode 1
+    outs = [o for _, o in p.log[k:]]
+    assert p.b.last_end == 'aligned' and first_false(outs) == N_ALIGN - 1
+    assert all(r for r, _ in p.log[k:])                              # mode 0 still paused there
+
+  def test_signal_off_ends_C_no_hold(self):
+    p = _Pair(2, delay=3)
+    p.run(100, v=5.0, left=True)
+    outs = p.run(400, v=5.0)
+    assert not any(o for _, o in outs) and outs[0][0]                 # mode 0 pauses for the delay; mode 2 stays on
+    assert p.b.state == 'idle'
+
+  def test_hazards_at_the_crossing_no_hold(self):
+    p = _Pair(2, delay=3)
+    thr = 20 * CV.MPH_TO_MS
+    p.run(100, v=thr - 0.3, left=True)
+    outs = p.run(300, v=thr + 0.3, left=True, right=True)
+    assert not any(o for _, o in outs) and p.b.state == 'idle'
+
+  def test_hazards_ending_C_below_the_threshold_no_hold(self):
+    p = _Pair(2, delay=3)
+    p.run(100, v=5.0, left=True)
+    assert not any(o for _, o in p.run(300, v=5.0, left=True, right=True))
+
+  def test_side_flip_at_the_crossing(self):
+    p = _Pair(2, delay=3)
+    i = _approach_and_cross(p, 20 * CV.MPH_TO_MS, cross_left=False, cross_right=True, after=500)
+    assert p.log[i] == (True, True) and all(r == o for r, o in p.log[i:])
+
+  def test_C_again_after_the_crossing_is_the_normal_hold(self):
+    p = _Pair(2, delay=3)
+    thr = 20 * CV.MPH_TO_MS
+    i = _approach_and_cross(p, thr, after=50)
+    p.run(100, v=thr - 0.3, left=True)                               # back under: HOLD in C
+    assert p.b.state == 'hold' and p.b.wait_timer == 3
+    p.run(500, v=thr + 0.3)
+    assert all(r == o for r, o in p.log[i:])
+
+  def test_dithering_around_the_threshold(self):
+    for min_mph in (15, 20):
+      thr = min_mph * CV.MPH_TO_MS
+      p = _Pair(2, delay=3, min_speed=min_mph)
+      holds = 0
+      first = None
+      for phase in range(3):
+        prev = p.b.state
+        p.run(100, v=thr - 1.0, left=True)                            # into the band: lane keeping (IDLE inside C)
+        assert p.b.state == 'idle' and not p.log[-1][1], (min_mph, phase)
+        for k in range(1000):                                        # 10 s of +-0.4 m/s around the threshold, signal on
+          prev = p.b.state
+          p.step(thr + 0.4 * math.sin(2 * math.pi * k / 37), left=True)
+          if prev == 'idle' and p.b.state == 'hold':
+            holds += 1
+            assert p.b.hold_cause == 'blinker'
+            first = len(p.log) - 1 if first is None else first
+        p.run(400, v=thr + 1.0, left=True)                           # above, signal on, until the delay runs out
+        p.run(50, v=thr + 1.0)
+        assert p.b.state == 'idle'
+      assert holds == 3, (min_mph, holds)                            # one per upward crossing from IDLE, no more
+      # from the first crossing on, mode 2 differs from mode 0 only by keeping the lane inside C after a finished hold
+      seg = p.log[first:]
+      assert all(r or not o for r, o in seg)
+      assert _toggles([o for _, o in seg]) <= _toggles([r for r, _ in seg]) + 2 * 2   # + one off/on pair per later band entry
+
+  def test_frame_guard_at_the_crossing(self):
+    p = _Pair(2, delay=3)
+    thr = 20 * CV.MPH_TO_MS
+    p.run(100, v=thr - 0.3, left=True)
+    p.step(thr + 0.3, left=True)
+    w = p.b.wait_timer
+    assert p.step(thr + 0.3, left=True, same_frame=True)[1] is True and p.b.wait_timer == w
+    p.run(500, v=thr + 0.3, left=True)
+    assert all(r == o for r, o in p.log[100:])
+
+  def test_delay_changed_on_the_crossing_frame_follows_mode0(self):
+    # mode 0's timer was set on the last C frame; a new delay only applies from the next C frame
+    p = _Pair(2, delay=3)
+    thr = 20 * CV.MPH_TO_MS
+    p.run(100, v=thr - 0.3, left=True)
+    p.ref.reengage_delay = p.b.reengage_delay = 10
+    i = len(p.log)
+    p.run(1200, v=thr + 0.3, left=True)
+    assert all(r == o for r, o in p.log[i:]) and sum(o for _, o in p.log[i:]) == REF3     # the old delay, 3 s
+
+  def test_enabled_off_across_the_crossing_follows_mode0(self):
+    p = _Pair(2, delay=3)
+    thr = 20 * CV.MPH_TO_MS
+    p.run(100, v=thr - 0.3, left=True)
+    p.ref.enabled = p.b.enabled = False
+    p.run(50, v=thr + 0.3, left=True)
+    p.ref.enabled = p.b.enabled = True
+    i = len(p.log)
+    p.run(500, v=thr + 0.3, left=True)
+    assert p.log[i] == (True, True) and all(r == o for r, o in p.log[i:])
+
+  def test_switch_from_mode0_starts_without_a_stale_C(self):
+    # 0 -> 2 with today's timer at 0 (delay 0): nothing inherited, and the next C end must not invent a hold
+    p = _Pair(0, delay=0)
+    p.run(100, v=5.0, left=True)
+    p.b.mode = 2
+    assert p.step(20 * CV.MPH_TO_MS + 0.3, left=True) == (False, False) and p.b.state == 'idle'
+
+  def test_mode1_unaffected(self):
+    for delay in (0, 1, 3, 10):
+      p = _Pair(1, delay=delay)
+      thr = 20 * CV.MPH_TO_MS
+      p.run(100, v=thr - 0.3, left=True)
+      p.run(delay * 100 + 300, v=thr + 0.3, left=True)
+      p.run(300, v=thr + 0.3)
+      assert all(r == o for r, o in p.log), delay                      # alignment impossible: mode 1 == mode 0
 
 
 def _random_sequence(rng: random.Random, n: int):

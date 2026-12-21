@@ -23,6 +23,8 @@ from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_SPEED_MIN
 #      Lane keeping only runs where the plan is a lane-keeping plan: below PLAN_MIN_SPEED the pause holds at once
 #      (cause 'slow'); at or above LANE_CHANGE_SPEED_MIN (20 mph, only inside C when BlinkerMinLateralControlSpeed is set
 #      above 20) the entry is today's. With LaneTurnDesire on, mode 2 runs as mode 1 (review R2 M1).
+#      Leaving C upward with one blinker still on (speed passed the threshold, wheel never taken) starts the pause there,
+#      frame-identical to mode 0 from that frame on (until both blinkers are off and the wheel is on the path).
 # Invariant: in modes 1 and 2 this class only pauses on frames where mode 0 pauses (it can only turn lateral ON
 # earlier). Anything non-finite reads as "driver steering" / "off lane" / "not aligned", i.e. toward today's rule.
 
@@ -91,6 +93,7 @@ class BlinkerPauseLateral:
     self.wait_timer = 0.0
     self.align_timer = 0.0
     self.since_c_end = 0.0          # s since C last ended, while in HOLD (for the transition log)
+    self.prev_C = False             # C on the last mode-1/2 step (kept across disabled spells, as mode 0's timer is)
     self._mode_applied = 0          # the mode the last enabled update() ran in
     self._last_frame_time = None
 
@@ -113,6 +116,7 @@ class BlinkerPauseLateral:
   def _switch_mode(self, old: int, new: int) -> None:
     """DESIGN Note (2)."""
     if old == 0:
+      self.prev_C = False           # not tracked in mode 0; today's timer (inherited below) carries the pause instead
       if self.blinker_off_timer > 0:
         self._enter_hold('mode0')
         self.wait_timer = self.blinker_off_timer
@@ -170,7 +174,9 @@ class BlinkerPauseLateral:
     dt = DT_CTRL
     left, right = CS.leftBlinker, CS.rightBlinker
     speed_factor = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
-    C = (left != right) and CS.vEgo < self.min_speed * speed_factor
+    one = left != right
+    C = one and CS.vEgo < self.min_speed * speed_factor
+    prev_C, self.prev_C = self.prev_C, C
 
     tq = CS.steeringTorque
     wheel = CS.steeringAngleDeg - angle_offset_deg
@@ -180,6 +186,7 @@ class BlinkerPauseLateral:
 
     if self.state == IDLE:
       if C:
+        self.wait_timer = self.reengage_delay   # as mode 0's timer on a C frame (used if C ends upward)
         if mode == 1 or CS.vEgo >= LANE_CHANGE_SPEED_MIN:
           cause = 'blinker'         # today's entry (above 20 mph a blinker can arm a lane change)
         elif CS.vEgo < PLAN_MIN_SPEED:
@@ -201,10 +208,20 @@ class BlinkerPauseLateral:
           self._enter_hold(cause)
           if lane_change_active:
             self.by_lane_change = True   # conservative: a lane change seen on the entry frame rules out alignment, any cause
-      else:
-        self.steer_timer = 0.0
-        self.fast_timer = 0.0
-      return self.state == HOLD
+        return self.state == HOLD
+      self.steer_timer = 0.0
+      self.fast_timer = 0.0
+      if not (prev_C and one):
+        return False
+      # C ended with one blinker still on: the speed passed the threshold (DESIGN rev 3, "leaving the band upward").
+      # Mode 0 is now at wait_timer (set on the last C frame) minus dt: take that state and step it as a hold this frame.
+      # Not gated on mode 2: in mode 1 IDLE never follows a C frame except at a 2 -> 1 switch on this very frame,
+      # where taking mode 0's pause is the conservative side.
+      self.state = HOLD
+      self.hold_cause = 'blinker'
+      self.align_timer = 0.0
+      self.since_c_end = 0.0
+      self.by_lane_change = lane_change_active
 
     # HOLD
     if lane_change_active:
