@@ -93,6 +93,17 @@ def first_false(seq):
   return next((i for i, x in enumerate(seq) if not x), None)
 
 
+class TestConstants(OpenpilotTestCase):
+  def test_constants_are_the_spec_table(self):
+    # DESIGN.md "Constants"; every behaviour test below is written relative to these names, so this pins the values
+    spec = {'STEER_TORQUE': 800, 'ENTRY_TIME': 0.10, 'ENTRY_LEAK': 3.0, 'FAST_TORQUE': 1500, 'FAST_TIME': 0.03,
+            'LANE_MAX_ANGLE': 20.0, 'ALIGN_TOL': 8.0, 'ALIGN_MAX_ANGLE': 30.0, 'ALIGN_MAX_RATE': 45.0, 'ALIGN_TIME': 0.2,
+            'ALIGN_MIN_SPEED': 2.5, 'MAX_MODE': 2}
+    for name, value in spec.items():
+      assert getattr(bpl, name) == value, (name, getattr(bpl, name))
+    assert (N_ENTRY, N_FAST, N_ALIGN) == (10, 3, 20)
+
+
 class TestModeTable(OpenpilotTestCase):
   def test_mode0_is_todays_rule(self):
     d = Drive(0)
@@ -191,6 +202,11 @@ class TestHandOffTriggers(OpenpilotTestCase):
   def test_torque_non_finite_is_steering(self):
     i, d = self._onset(tq=math.nan)
     assert i == N_FAST - 1 and d.b.hold_cause == 'steer'
+
+  def test_torque_non_finite_counts_on_the_slow_path(self):
+    d = Drive(2)
+    out = [d.step(left=True, tq=t) for t in [math.nan, math.nan, 900.0] * 3 + [math.nan]]   # fast path never reaches 3
+    assert out == [False] * 9 + [True]
 
   def test_lane_change(self):
     i, d = self._onset(lc=True)
@@ -330,6 +346,12 @@ class TestHold(OpenpilotTestCase):
         assert out == r, (mode, i)                  # mode 2: model None is the plan cause, so it pauses with C
 
   def test_metric_threshold(self):
+    for mode in (0, 1):                                             # exactly at the threshold is not below it
+      b = make(mode)                                                # (a float64 vEgo: capnp's float32 would round it)
+      cs = SimpleNamespace(vEgo=20 * CV.MPH_TO_MS, leftBlinker=True, rightBlinker=False, steeringTorque=0.0,
+                           steeringAngleDeg=0.0, steeringRateDeg=0.0)
+      assert b.update(cs, frame_time=1, model_angle_deg=0.0) is False, mode
+
     d = Drive(1, is_metric=True, min_speed=30)
     assert d.step(v=30 * CV.KPH_TO_MS - 0.01, left=True) is True
     d = Drive(1, is_metric=True, min_speed=30)
@@ -346,6 +368,29 @@ class TestResume(OpenpilotTestCase):
   def test_aligned_resumes_after_align_time(self):
     i, d = self._resume_after()
     assert i == N_ALIGN - 1 and d.b.last_end == 'aligned'
+    assert d.b.hold_cause is None and d.b.state == 'idle'
+
+  def test_entry_timers_restart_after_a_hold(self):
+    d = Drive(2)
+    d.run(N_ENTRY, left=True, tq=900)                               # steer timer at ENTRY_TIME
+    tail = d.run(N_ALIGN)
+    assert tail[-1] is False and d.b.last_end == 'aligned'         # resumed; C comes back on the very next frame
+    assert d.run(N_ENTRY, left=True, tq=900) == [False] * (N_ENTRY - 1) + [True]
+    d = Drive(2)
+    d.run(N_FAST, left=True, tq=2000)
+    d.run(N_ALIGN)
+    assert d.b.state == 'idle'
+    assert d.run(N_FAST, left=True, tq=2000) == [False] * (N_FAST - 1) + [True]
+
+  def test_one_frame_C_after_an_aligned_resume(self):
+    # review M2/C3: the alignment timer starts from zero on every hold
+    d = Drive(1)
+    d.run(5, left=True)
+    d.run(N_ALIGN)
+    assert d.b.last_end == 'aligned' and d.b.state == 'idle'
+    assert d.step(left=True) is True                                # one frame of C
+    tail = d.run(100)
+    assert first_false(tail) == N_ALIGN - 1
 
   def test_boundaries_still_aligned(self):
     i, _ = self._resume_after(wheel=ALIGN_MAX_ANGLE, model=ALIGN_MAX_ANGLE - ALIGN_TOL, rate=ALIGN_MAX_RATE, tq=STEER_TORQUE,
@@ -358,6 +403,7 @@ class TestResume(OpenpilotTestCase):
   def test_each_term_alone_keeps_the_pause(self):
     cases = {
       'signal still on': {'v': FAST, 'left': True},
+      'right signal still on': {'v': FAST, 'right': True},
       'hazards': {'left': True, 'right': True},
       'model None': {'model': None},
       'model NaN': {'model': math.nan},
@@ -434,6 +480,12 @@ class TestResume(OpenpilotTestCase):
     assert d.b.since_c_end == 0.0
     d.run(N_ALIGN)
     assert d.b.state == 'idle' and abs(d.b.since_c_end - ALIGN_TIME) < 1e-9
+    d.step(left=True)                                               # a new hold restarts it
+    assert d.b.since_c_end == 0.0
+    d.run(5, model=None)
+    d.step(left=True)                                               # C returning while waiting restarts it
+    d.run(N_ALIGN)
+    assert d.b.state == 'idle' and abs(d.b.since_c_end - ALIGN_TIME) < 1e-9
 
 
 class TestFrameGuard(OpenpilotTestCase):
@@ -484,6 +536,15 @@ class TestModeSwitch(OpenpilotTestCase):
     d.b.mode = 2
     assert d.step(left=True) is False and d.b.state == 'idle'
 
+  def test_entry_timers_restart_after_mode0(self):
+    for tq, n in ((900, N_ENTRY), (2000, N_FAST)):
+      d = Drive(2, delay=0)
+      d.run(n - 1, left=True, tq=tq)                                # one frame short of a hand-off
+      d.b.mode = 0
+      d.step(left=True, tq=tq)                                       # today's rule, delay 0: nothing left after C
+      d.b.mode = 2
+      assert d.run(n, left=True, tq=tq) == [False] * (n - 1) + [True], tq
+
   def test_0_to_1_during_C(self):
     d = Drive(0)
     d.run(10, left=True)
@@ -498,6 +559,7 @@ class TestModeSwitch(OpenpilotTestCase):
     d.b.mode = 0
     out = d.step()
     assert out is True and abs(d.b.blinker_off_timer - (w - DT)) < 1e-9 and d.b.state == 'idle' and d.b.last_end == 'mode0'
+    assert d.b.hold_cause is None
     tail = d.run(400)
     assert first_false(tail) == REF3 - 51
 

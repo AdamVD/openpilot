@@ -204,9 +204,9 @@ class BlinkerPauseLateral:
 
     self.wait_timer -= dt
     self.since_c_end += dt
-    aligned = (self.align_allowed and not left and not right and not self.by_lane_change and not lane_change_active and
-               self.hold_cause != 'mode0' and model_angle_deg is not None and
-               tq_ok and math.isfinite(wheel) and math.isfinite(rate) and math.isfinite(model_angle_deg) and
+    # the isfinite terms are explicit for the reader: a NaN/inf would already fail the comparisons below
+    aligned = (self.align_allowed and not left and not right and not self.by_lane_change and self.hold_cause != 'mode0' and
+               model_angle_deg is not None and tq_ok and math.isfinite(wheel) and math.isfinite(rate) and math.isfinite(model_angle_deg) and
                CS.vEgo >= ALIGN_MIN_SPEED and
                abs(model_angle_deg - wheel) <= ALIGN_TOL and abs(wheel) <= ALIGN_MAX_ANGLE and
                abs(rate) <= ALIGN_MAX_RATE and abs(tq) <= STEER_TORQUE)
