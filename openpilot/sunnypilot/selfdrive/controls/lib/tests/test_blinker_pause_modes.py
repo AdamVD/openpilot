@@ -18,8 +18,9 @@ from openpilot.common.test import OpenpilotTestCase
 import openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral as bpl
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import (
   BlinkerPauseLateral, sanitize_blinker_mode, STEER_TORQUE, ENTRY_TIME, ENTRY_LEAK, FAST_TORQUE, FAST_TIME, LANE_MAX_ANGLE,
-  ALIGN_TOL, ALIGN_MAX_ANGLE, ALIGN_MAX_RATE, ALIGN_TIME, ALIGN_MIN_SPEED,
+  ALIGN_TOL, ALIGN_MAX_ANGLE, ALIGN_MAX_RATE, ALIGN_TIME, PLAN_MIN_SPEED,
 )
+from openpilot.selfdrive.controls.lib import desire_helper
 
 DT = 0.01
 SLOW = 5.0     # m/s, below the 20 mph threshold (8.94 m/s)
@@ -34,8 +35,11 @@ class _ReferenceBlinker:
   def __init__(self, min_speed=20, delay=3, is_metric=False):
     self.min_speed, self.reengage_delay, self.is_metric = min_speed, delay, is_metric
     self.blinker_off_timer = 0.0
+    self.enabled = True
 
   def update(self, CS, DT_CTRL=0.01):
+    if not self.enabled:
+      return False
     one_blinker = CS.leftBlinker != CS.rightBlinker
     min_speed_ms = self.min_speed * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS)
     below_speed = CS.vEgo < min_speed_ms
@@ -59,8 +63,9 @@ REF = {d: _ref_first_false(d) for d in (0, 1, 2, 3, 5)}
 REF3 = REF[3]
 
 
-def make(mode, delay=3, min_speed=20, align_allowed=True, is_metric=False):
+def make(mode, delay=3, min_speed=20, align_allowed=True, is_metric=False, lane_turn_desire=False):
   b = BlinkerPauseLateral()
+  b.lane_turn_desire = lane_turn_desire
   b.enabled = True
   b.is_metric = is_metric
   b.min_speed = min_speed
@@ -97,11 +102,13 @@ class TestConstants(OpenpilotTestCase):
   def test_constants_are_the_spec_table(self):
     # DESIGN.md "Constants"; every behaviour test below is written relative to these names, so this pins the values
     spec = {'STEER_TORQUE': 800, 'ENTRY_TIME': 0.10, 'ENTRY_LEAK': 3.0, 'FAST_TORQUE': 1500, 'FAST_TIME': 0.03,
-            'LANE_MAX_ANGLE': 20.0, 'ALIGN_TOL': 8.0, 'ALIGN_MAX_ANGLE': 30.0, 'ALIGN_MAX_RATE': 45.0, 'ALIGN_TIME': 0.2,
-            'ALIGN_MIN_SPEED': 2.5, 'MAX_MODE': 2}
+            'LANE_MAX_ANGLE': 15.0, 'ALIGN_TOL': 8.0, 'ALIGN_MAX_ANGLE': 30.0, 'ALIGN_MAX_RATE': 45.0, 'ALIGN_TIME': 0.2,
+            'PLAN_MIN_SPEED': 2.5, 'MAX_MODE': 2}
     for name, value in spec.items():
       assert getattr(bpl, name) == value, (name, getattr(bpl, name))
     assert (N_ENTRY, N_FAST, N_ALIGN) == (10, 3, 20)
+    # the upper edge of mode-2 lane keeping is desire_helper's own lane-change arming speed, 20 mph
+    assert bpl.LANE_CHANGE_SPEED_MIN == desire_helper.LANE_CHANGE_SPEED_MIN == 20 * CV.MPH_TO_MS
 
 
 class TestModeTable(OpenpilotTestCase):
@@ -177,9 +184,9 @@ class TestHandOffTriggers(OpenpilotTestCase):
       assert i == 0 and d.b.hold_cause == 'plan'
 
   def test_wheel_cap_uses_offset_free_angle(self):
-    i, _ = self._onset(wheel=LANE_MAX_ANGLE, offset=5.0, model=0.0)   # raw reads 25
+    i, _ = self._onset(wheel=LANE_MAX_ANGLE, offset=5.0, model=0.0)   # raw reads 20
     assert i is None
-    i, _ = self._onset(wheel=LANE_MAX_ANGLE + 0.1, offset=-5.0, model=0.0)   # raw reads 15.1
+    i, _ = self._onset(wheel=LANE_MAX_ANGLE + 0.1, offset=-5.0, model=0.0)   # raw reads 10.1
     assert i == 0
 
   def test_model_cap(self):
@@ -394,7 +401,7 @@ class TestResume(OpenpilotTestCase):
 
   def test_boundaries_still_aligned(self):
     i, _ = self._resume_after(wheel=ALIGN_MAX_ANGLE, model=ALIGN_MAX_ANGLE - ALIGN_TOL, rate=ALIGN_MAX_RATE, tq=STEER_TORQUE,
-                              v=ALIGN_MIN_SPEED)
+                              v=PLAN_MIN_SPEED)
     assert i == N_ALIGN - 1
     i, _ = self._resume_after(wheel=-ALIGN_MAX_ANGLE, model=-ALIGN_MAX_ANGLE + ALIGN_TOL, rate=-ALIGN_MAX_RATE,
                               tq=-STEER_TORQUE)
@@ -410,7 +417,7 @@ class TestResume(OpenpilotTestCase):
       'wheel NaN': {'wheel': math.nan, 'model': 0.0},
       'rate NaN': {'rate': math.nan},
       'torque NaN': {'tq': math.nan},
-      'slow': {'v': ALIGN_MIN_SPEED - 0.01},
+      'slow': {'v': PLAN_MIN_SPEED - 0.01},
       'speed NaN': {'v': math.nan},
       'model far': {'wheel': 0.0, 'model': ALIGN_TOL + 0.01},
       'model far neg': {'wheel': 0.0, 'model': -(ALIGN_TOL + 0.01)},
@@ -610,6 +617,84 @@ class TestSanitize(OpenpilotTestCase):
       assert b.mode == want, raw
 
 
+class TestRev3Edges(OpenpilotTestCase):
+  """Fix round (DESIGN rev 3): LaneTurnDesire interlock, the 20 mph upper edge and the PLAN_MIN_SPEED lower edge of
+  mode-2 lane keeping."""
+
+  def test_lane_turn_desire_makes_mode2_mode1(self):
+    d = Drive(2, lane_turn_desire=True)
+    assert d.step(left=True) is True                                # today's entry: at once, lane keeping or not
+    assert d.b.hold_cause == 'blinker' and d.b.mode == 2           # the owner's setting is still reported
+    tail = d.run(100)
+    assert first_false(tail) == N_ALIGN - 1                         # mode 1's resume
+
+  def test_lane_turn_desire_switch_keeps_the_state(self):
+    d = Drive(2)
+    assert not any(d.run(20, left=True))                            # mode 2 lane keeping
+    d.b.lane_turn_desire = True
+    assert d.step(left=True) is True and d.b.hold_cause == 'blinker'   # effective mode 1: C -> hold at once
+    d.b.lane_turn_desire = False
+    assert all(d.run(50, left=True)) and d.b.hold_cause == 'blinker'   # 1 -> 2 keeps the hold
+    assert first_false(d.run(100)) == N_ALIGN - 1
+    assert not any(d.run(20, left=True))                            # a fresh C in mode 2 lane-keeps again
+
+  def test_get_params_reads_lane_turn_desire(self):
+    params = Params()
+    params.put("BlinkerPauseMode", 2, block=True)
+    params.put_bool("LaneTurnDesire", True, block=True)
+    b = BlinkerPauseLateral()
+    assert b.lane_turn_desire is True and b.mode == 2               # read at init
+    params.put_bool("LaneTurnDesire", False, block=True)
+    b.get_params()
+    assert b.lane_turn_desire is False and b.mode == 2
+    params.put_bool("LaneTurnDesire", True, block=True)
+    b.get_params()
+    assert b.lane_turn_desire is True
+    b.enabled, b.min_speed, b.align_allowed = True, 20, True
+    cs = car.CarState.new_message()
+    cs.vEgo, cs.leftBlinker = SLOW, True
+    assert b.update(cs, frame_time=1, model_angle_deg=0.0) is True and b.hold_cause == 'blinker'
+
+  def test_upper_edge_is_todays_entry(self):
+    mph = CV.MPH_TO_MS
+    d = Drive(2, min_speed=25)
+    assert d.step(v=22 * mph, left=True) is True and d.b.hold_cause == 'blinker'   # C, v >= 20 mph: at once
+    d = Drive(2, min_speed=25)
+    assert d.step(v=22 * mph, left=True, tq=1300) is True           # a nudge there: paused on that frame
+    d = Drive(2, min_speed=25)
+    assert not any(d.run(50, v=19.9 * mph, left=True))              # just below 20 mph: lane keeping
+    assert d.step(v=20.1 * mph, left=True) is True                  # crossing 20 mph inside C: today's entry
+
+  def test_lower_edge_slow(self):
+    d = Drive(2)
+    assert d.step(v=PLAN_MIN_SPEED - 0.1, left=True) is True and d.b.hold_cause == 'slow'
+    d = Drive(2)
+    assert not any(d.run(50, v=PLAN_MIN_SPEED, left=True))          # at 2.5 m/s the plan counts (float32-exact)
+
+  def test_stop_with_the_signal_on_holds_through_C(self):
+    d = Drive(2)
+    assert not any(d.run(50, v=SLOW, left=True))
+    outs = [d.step(v=SLOW * (1 - k / 200), left=True) for k in range(201)]   # brake to a stop, signal on
+    first = outs.index(True)
+    assert SLOW * (1 - first / 200) < PLAN_MIN_SPEED and not any(outs[:first]) and all(outs[first:])
+    assert d.b.hold_cause == 'slow'
+    assert all(d.run(500, v=0.0, left=True))                        # waiting at the junction
+    assert all(d.step(v=v, left=True) for v in (0.5, 1.5, 3.0, 5.0, 6.0))   # pulling away, still signaling: held
+    assert d.b.hold_cause == 'slow'
+    assert first_false(d.run(100, v=6.0)) == N_ALIGN - 1            # signal off, on the path: mode-1 resume
+
+  def test_a_lane_change_at_entry_rules_out_alignment_whatever_the_cause(self):
+    # conservative: by_lane_change follows lane_change_active on the entry frame too, not only for cause 'laneChange'
+    for kw in ({'v': PLAN_MIN_SPEED - 0.1}, {'v': 22 * CV.MPH_TO_MS}):
+      d = Drive(2, min_speed=25)
+      d.step(left=True, lc=True, **kw)
+      assert d.b.state == 'hold' and d.b.by_lane_change, kw
+      assert first_false(d.run(400)) == REF3
+    d = Drive(1)
+    d.step(left=True, lc=True)
+    assert d.b.by_lane_change and first_false(d.run(400)) == REF3
+
+
 def _random_sequence(rng: random.Random, n: int):
   """carState-like frames with blinker spells, threshold crossings, torque bursts, wheel/model excursions and
   missing/NaN model angles, built as segments so that the interesting states actually occur."""
@@ -620,7 +705,8 @@ def _random_sequence(rng: random.Random, n: int):
   while len(frames) < n:
     seg = rng.randint(5, 250)
     blink = rng.choice(['none', 'none', 'left', 'right', 'both', 'flip'])
-    v_target = rng.choice([rng.uniform(0.0, thr - 0.5), rng.uniform(thr - 0.3, thr + 0.3), rng.uniform(thr, 15.0), 2.4, 2.6])
+    v_target = rng.choice([rng.uniform(0.0, thr - 0.5), rng.uniform(thr - 0.3, thr + 0.3), rng.uniform(thr, 15.0), 2.4, 2.6,
+                           rng.uniform(1.5, 3.5), 0.0, rng.uniform(10.5, 14.0), rng.uniform(14.0, 25.0)])
     tq_mode = rng.choice(['quiet', 'quiet', 'light', 'burst', 'fast', 'nan'])
     model_mode = rng.choice(['track', 'track', 'track', 'off', 'none', 'nan', 'big'])
     lc = rng.random() < 0.12
@@ -662,10 +748,12 @@ class TestInvariantProperty(OpenpilotTestCase):
   SEQS = 200
   FRAMES = 3000
 
-  def _check(self, mode_switching: bool):
-    rng = random.Random(20261220 + int(mode_switching))
-    counts = {'frames': 0, 'ref_pause': 0, 'newly_on': {1: 0, 2: 0}, 'aligned': {1: 0, 2: 0}, 'causes': set(), 'dup': 0}
-    for s in range(self.SEQS):
+  def _check(self, mode_switching: bool, param_switching: bool = False, seqs: int | None = None):
+    seqs = seqs or self.SEQS
+    rng = random.Random(20261220 + int(mode_switching) + 2 * int(param_switching))
+    counts = {'frames': 0, 'ref_pause': 0, 'newly_on': {1: 0, 2: 0}, 'aligned': {1: 0, 2: 0}, 'causes': set(), 'dup': 0,
+              'param_changes': 0, 'disabled_frames': 0, 'upper_edge_entries': 0, 'ltd_entries': 0}
+    for s in range(seqs):
       delay = rng.choice([0, 1, 2, 3, 3, 5])
       ref = _ReferenceBlinker(delay=delay)
       m0 = make(0, delay=delay)
@@ -674,6 +762,25 @@ class TestInvariantProperty(OpenpilotTestCase):
       for i, (v, left, right, tq, wheel, rate, model, lc) in enumerate(_random_sequence(rng, self.FRAMES)):
         cs = SimpleNamespace(vEgo=v, leftBlinker=left, rightBlinker=right, steeringTorque=tq,
                              steeringAngleDeg=wheel + offset, steeringRateDeg=rate)
+        if param_switching and rng.random() < 0.003:
+          # the same param change reaches every instance, as get_params would deliver it (LaneTurnDesire only matters
+          # to the new modes); R2 m6
+          counts['param_changes'] += 1
+          what = rng.choice(['enabled', 'delay', 'min_speed', 'metric', 'ltd'])
+          val = {'enabled': rng.random() < 0.7, 'delay': rng.choice([0, 1, 3, 10]), 'min_speed': rng.choice([0, 5, 20, 30, 255]),
+                 'metric': rng.random() < 0.5, 'ltd': rng.random() < 0.5}[what]
+          for b in (ref, m0, *ms.values()):
+            if what == 'enabled':
+              b.enabled = val
+            elif what == 'delay':
+              b.reengage_delay = val
+            elif what == 'min_speed':
+              b.min_speed = val
+            elif what == 'metric':
+              b.is_metric = val
+            elif b is not ref:
+              b.lane_turn_desire = val
+        counts['disabled_frames'] += not ref.enabled
         r = ref.update(cs)
         assert m0.update(cs, frame_time=i, angle_offset_deg=offset, model_angle_deg=model, lane_change_active=lc) == r, (s, i)
         if mode_switching and rng.random() < 0.004:
@@ -688,6 +795,11 @@ class TestInvariantProperty(OpenpilotTestCase):
             assert b.update(cs, frame_time=i, angle_offset_deg=offset, model_angle_deg=model, lane_change_active=lc) == out
           if r and not out:
             counts['newly_on'][k] += 1
+          if k == 2 and prev_state == 'idle' and b.state == 'hold' and b.hold_cause == 'blinker' and b.mode == 2:
+            if b.lane_turn_desire:
+              counts['ltd_entries'] += 1                        # mode 2 entered as mode 1 (LaneTurnDesire)
+            elif v >= bpl.LANE_CHANGE_SPEED_MIN:
+              counts['upper_edge_entries'] += 1                 # mode 2 entered as today at/above 20 mph
           if prev_state == 'hold' and b.state == 'idle' and b.last_end == 'aligned':
             counts['aligned'][k] += 1
           if b.hold_cause:
@@ -695,20 +807,28 @@ class TestInvariantProperty(OpenpilotTestCase):
         counts['frames'] += 1
         counts['ref_pause'] += r
     print(f"\nproperty (switching={mode_switching}): {counts}")
-    assert counts['frames'] == self.SEQS * self.FRAMES
+    assert counts['frames'] == seqs * self.FRAMES
     assert 0.05 * counts['frames'] < counts['ref_pause'] < 0.95 * counts['frames']
     for k in (1, 2):
       assert counts['newly_on'][k] > 1000, counts
-    assert counts['causes'] >= {'blinker', 'steer', 'plan', 'laneChange'} | ({'mode0'} if mode_switching else set())
+    assert counts['causes'] >= {'blinker', 'steer', 'plan', 'laneChange', 'slow'} | ({'mode0'} if mode_switching else set())
     assert counts['dup'] > 1000
+    if param_switching:
+      assert counts['param_changes'] > 1000 and counts['disabled_frames'] > 10000, counts
+      assert counts['upper_edge_entries'] > 10 and counts['ltd_entries'] > 10, counts
     return counts
 
   def test_new_modes_pause_only_where_mode0_does(self):
-    c = self._check(False)
+    # rev 3 moved part of the speed mix outside the lane-keeping band (slow / >= 20 mph); twice the sequences keep the
+    # alignment-resume coverage above the same floor rather than lowering it
+    c = self._check(False, seqs=2 * self.SEQS)
     assert c['aligned'][1] > 50 and c['aligned'][2] > 50, c
 
   def test_invariant_with_mode_switches(self):
     self._check(True)
+
+  def test_invariant_with_param_changes(self):
+    self._check(True, param_switching=True)
 
   def test_mode1_without_alignment_equals_mode0(self, monkeypatch):
     monkeypatch.setattr(bpl, 'ALIGN_TOL', -1.0)
