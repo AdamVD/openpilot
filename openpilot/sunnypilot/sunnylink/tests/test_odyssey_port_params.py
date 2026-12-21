@@ -19,6 +19,7 @@ PORT_PARAMS = {
   "SteerSaturatedMinSpeed": ("INT", 50),
   "LatNudgeMode": ("INT", 0),
   "LatNudgeYieldCounts": ("INT", 1500),
+  "BlinkerPauseMode": ("INT", 0),
 }
 
 # registered by the port but internal, so deliberately not a SunnyLink setting (none at present)

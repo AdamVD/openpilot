@@ -92,6 +92,23 @@ sections:
       - type: param
         key: BlinkerPauseLateralControl
         equals: true
+    - key: BlinkerPauseMode
+      widget: option
+      title: Blinker Pause Mode
+      description: 0 pause at once and resume after the delay. 1 resume as soon as the wheel is back on the planned path
+        (at the latest after the delay). 2 also keep the lane below the speed with the signal on until you steer, the
+        plan leaves the lane or a lane change runs.
+      options:
+      - value: 0
+        label: '0'
+      - value: 1
+        label: '1'
+      - value: 2
+        label: '2'
+      enablement:
+      - type: param
+        key: BlinkerPauseLateralControl
+        equals: true
 - id: steer_pauses
   title: Steering Pauses and Nudges
   description: When lateral control steps back for the driver in curves and tight manoeuvres
