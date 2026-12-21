@@ -13,6 +13,7 @@ from openpilot.cereal import log, custom
 from opendbc.car import structs
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.models.helpers import get_active_model_runner
@@ -32,9 +33,11 @@ class ControlsExt(ModelStateBase):
     self._param_update_time: float = 0.0
     self.blinker_pause_lateral = BlinkerPauseLateral()
     # BlinkerPauseMode's alignment resume trusts modelV2.action.desiredCurvature while lateral is off; only the stock
-    # runner publishes it unsmoothed (op1/blinker/DESIGN.md Note 5). Read once: controlsd restarts every drive.
-    self.blinker_pause_lateral.align_allowed = self._stock_model_runner(params)
-    cloudlog.info(f"blinker pause: alignment resume {'allowed' if self.blinker_pause_lateral.align_allowed else 'off'} (stock model runner)")
+    # runner with LAT_SMOOTH_SECONDS == 0 publishes it unsmoothed (op1/blinker/DESIGN.md Note 5). Read once: controlsd
+    # restarts every drive.
+    self.blinker_pause_lateral.align_allowed = self._alignment_resume_allowed(params)
+    align = 'allowed' if self.blinker_pause_lateral.align_allowed else 'off'
+    cloudlog.info(f"blinker pause: alignment resume {align} (stock model runner, LAT_SMOOTH_SECONDS={LAT_SMOOTH_SECONDS})")
     self.curve_exit_pause_lateral = CurveExitPauseLateral()
     self.sharp_turn_pause_lateral = SharpTurnPauseLateral()
     self.lat_active = False
@@ -107,6 +110,11 @@ class ControlsExt(ModelStateBase):
       return False
 
   @staticmethod
+  def _alignment_resume_allowed(params: Params) -> bool:
+    """DESIGN Note 5: the stock runner AND modeld's lateral action unsmoothed (LAT_SMOOTH_SECONDS == 0)."""
+    return ControlsExt._stock_model_runner(params) and LAT_SMOOTH_SECONDS == 0.0
+
+  @staticmethod
   def _lane_change_active(sm: messaging.SubMaster) -> bool:
     """A lane change is under way (as controlsd reads it for the blinkers: the last modelV2 received)."""
     return sm['modelV2'].meta.laneChangeState not in (log.LaneChangeState.off, log.LaneChangeState.preLaneChange)
@@ -115,6 +123,10 @@ class ControlsExt(ModelStateBase):
     bp = self.blinker_pause_lateral
     new_modes = bp.enabled and bp.mode in (1, 2)
     prev_state, prev_cause = bp.state, bp.hold_cause
+    if new_modes and not (sm.valid['modelV2'] and sm.alive['modelV2']):
+      # DESIGN Note 6: a stalled modeld keeps its last (valid) message; only alive drops. Applied here, not in
+      # lat_model_angle_deg, so the curve-exit pause gets today's input (and mode 0 reads no new field).
+      model_angle_deg = None
     paused = bp.update(sm['carState'], frame_time=sm.logMonoTime['carState'],
                        angle_offset_deg=sm['vehicleParameters'].angleOffsetDeg, model_angle_deg=model_angle_deg,
                        lane_change_active=self._lane_change_active(sm) if new_modes else False)

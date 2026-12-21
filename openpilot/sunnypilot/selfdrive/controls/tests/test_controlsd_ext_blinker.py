@@ -45,6 +45,7 @@ class _SM(dict):
     self['selfdriveState'] = SimpleNamespace(active=True)
     self['modelV2'] = messaging.new_message('modelV2').modelV2
     self.valid = {'modelV2': True}
+    self.alive = {'modelV2': True}
     self.logMonoTime = {'carState': 0}
 
   def set_model_angle(self, deg):
@@ -121,6 +122,30 @@ class TestBlinkerHook(OpenpilotTestCase):
     assert c.step(left=True) is False                               # mode 2: no model angle -> plan cause -> paused
     assert calls[0][1]['model_angle_deg'] is None and ext.blinker_pause_lateral.hold_cause == 'plan'
 
+  def test_model_dead_reads_as_none_for_the_blinker_pause_only(self, monkeypatch):
+    # DESIGN Note 6 / R2 m2: a stalled modeld keeps `valid`; only `alive` drops. The curve-exit pause keeps today's input.
+    ext = make_ext(2)
+    c = Cycle(ext)
+    c.sm.alive['modelV2'] = False
+    bp_calls = spy(monkeypatch, ext.blinker_pause_lateral, 'update')
+    ce_calls = spy(monkeypatch, ext.curve_exit_pause_lateral, 'update')
+    assert c.step(left=True, model=4.0) is False and ext.blinker_pause_lateral.hold_cause == 'plan'
+    assert bp_calls[0][1]['model_angle_deg'] is None
+    c.step(v=SLOW, model=4.0)                                       # C off: the pause still holds, curve exit not stepped
+    c2 = Cycle(make_ext(0))
+    c2.sm.alive['modelV2'] = False
+    ce2 = spy(monkeypatch, c2.ext.curve_exit_pause_lateral, 'update')
+    c2.step(model=4.0)
+    assert abs(ce2[0][0][5] - 4.0) < 1e-6                           # curve exit still gets the model angle
+    assert ce_calls == []
+
+  def test_model_alive_and_valid_passes_the_angle(self, monkeypatch):
+    ext = make_ext(2)
+    c = Cycle(ext)
+    calls = spy(monkeypatch, ext.blinker_pause_lateral, 'update')
+    c.step(left=True, model=4.0)
+    assert abs(calls[0][1]['model_angle_deg'] - 4.0) < 1e-6
+
   def test_lane_change_state_mapping(self):
     want = {LCS.off: False, LCS.preLaneChange: False, LCS.laneChangeStarting: True, LCS.laneChangeFinishing: True}
     assert set(want) == set(LCS.schema.enumerants.values())
@@ -195,6 +220,19 @@ class TestBlinkerHook(OpenpilotTestCase):
 class TestRunnerGate(OpenpilotTestCase):
   def test_stock_runner_default(self):
     assert ControlsExt._stock_model_runner(Params()) is True
+    assert ControlsExt._alignment_resume_allowed(Params()) is True
+    assert controlsd_ext.LAT_SMOOTH_SECONDS == 0.0
+
+  def test_lat_smoothing_turns_alignment_off(self, monkeypatch):
+    # DESIGN Note 5 / R2 m3: the property the gate stands for, not only the runner's identity
+    monkeypatch.setattr(controlsd_ext, 'LAT_SMOOTH_SECONDS', 0.1)
+    assert ControlsExt._stock_model_runner(Params()) is True
+    assert ControlsExt._alignment_resume_allowed(Params()) is False
+
+  def test_other_runner_turns_alignment_off(self):
+    params = Params()
+    params.put("ModelRunnerTypeCache", int(custom.ModelManagerSP.Runner.tinygrad), block=True)
+    assert ControlsExt._alignment_resume_allowed(params) is False
 
   def test_other_runner(self):
     params = Params()
@@ -222,6 +260,7 @@ class FakeSM:
       self.data[s] = getattr(m, s)
     self.valid = dict.fromkeys(SERVICES, True)
     self.valid['lateralManeuverPlan'] = False
+    self.alive = dict.fromkeys(SERVICES, True)
     self.updated = dict.fromkeys(SERVICES, False)
     self.logMonoTime = dict.fromkeys(SERVICES, 0)
     self.recv_frame = dict.fromkeys(SERVICES, 0)
@@ -245,7 +284,7 @@ class FakePM:
     self.sent[s] = dat
 
 
-def make_controls(blinker_mode: int, runner_cache: int | None = None):
+def make_controls(blinker_mode: int, runner_cache: int | None = None, lane_turn_desire: bool = False):
   from openpilot.selfdrive.controls.controlsd import Controls
   params = Params()
   CarInterface = interfaces[HONDA.HONDA_ODYSSEY]
@@ -257,6 +296,7 @@ def make_controls(blinker_mode: int, runner_cache: int | None = None):
   params.put("BlinkerMinLateralControlSpeed", 20, block=True)
   params.put("BlinkerLateralReengageDelay", 3, block=True)
   params.put("BlinkerPauseMode", blinker_mode, block=True)
+  params.put_bool("LaneTurnDesire", lane_turn_desire, block=True)
   if runner_cache is not None:
     params.put("ModelRunnerTypeCache", runner_cache, block=True)
   c = Controls()
@@ -310,6 +350,16 @@ class TestRealControls(OpenpilotTestCase):
       t += 1
       res.append(self._step(c, t, wheel=2.0, plan=2.0)[0])
     assert res.index(True) == round(ALIGN_TIME / 0.01) - 1          # back on the path: resumes after ALIGN_TIME
+
+  def test_lat_smoothing_read_at_init(self, monkeypatch):
+    monkeypatch.setattr(controlsd_ext, 'LAT_SMOOTH_SECONDS', 0.1)
+    assert make_controls(1).blinker_pause_lateral.align_allowed is False
+
+  def test_lane_turn_desire_end_to_end(self):
+    c = make_controls(2, lane_turn_desire=True)
+    assert c.blinker_pause_lateral.mode == 2 and c.blinker_pause_lateral.lane_turn_desire
+    lat, why = self._step(c, 1, left=True, wheel=2.0, plan=2.0)
+    assert not lat and why == 'blinker'                             # mode 2 runs as mode 1: paused at once
 
   def test_mode0_end_to_end_unchanged(self):
     c = make_controls(0)
